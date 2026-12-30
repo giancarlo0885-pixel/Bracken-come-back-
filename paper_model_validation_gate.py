@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import math
 import logging
 import os
 from walk_forward_validation import valid_heldout_evidence
@@ -80,15 +81,13 @@ def regime_validation_ok(signal: Any) -> tuple[bool, str]:
         for regime, payload in regimes.items():
             metrics = _json(payload)
             observed.add(str(regime))
-            sample_count = int(metrics.get("sample_count") or 0)
-            brier_skill = metrics.get("brier_skill_score")
-            ece = metrics.get("expected_calibration_error")
-            if sample_count < min_samples or brier_skill is None or ece is None:
-                continue
+            count, brier_skill, ece = (metrics.get(k) for k in ("sample_count","brier_skill_score","expected_calibration_error"))
             try:
-                if float(brier_skill) >= min_brier_skill and float(ece) <= max_ece:
+                if any(type(v) not in (int,float) or not math.isfinite(v) for v in (count,brier_skill,ece)):
+                    continue
+                if int(count)==count and count >= min_samples and min_brier_skill <= brier_skill <= 1 and 0 <= ece <= max_ece:
                     passed.add(str(regime))
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 continue
 
     if len(passed) >= min_regimes:

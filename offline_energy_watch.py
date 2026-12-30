@@ -24,12 +24,21 @@ def diagnose(rows, raw_dir, decision_date):
         if row.get("original_verified") is not True or row["source_url"]!=expected or hashlib.sha256(raw).hexdigest()!=row["source_sha256"]:
             return {**result,"reason":"UNVERIFIED_ORIGINAL"}
         text=" ".join(raw.decode("utf-8").split())
-        obs=re.search(r"week ending ([A-Za-z]+ \d+, \d{4})",text,re.I)
-        crude=re.search(r"Commercial crude oil inventories \(excluding the Strategic Petroleum Reserve\).*? to ([\d.]+) million barrels, (matching the five-year average|([\d.]+)% (above|below) the five-year average)\.",text,re.I)
-        if not obs or not crude:return {**result,"reason":"UNPARSEABLE_COMPARATOR"}
+        obs_matches=list(re.finditer(r"week ending ([A-Za-z]+ \d+, \d{4})",text,re.I))
+        crude_matches=list(re.finditer(r"Commercial crude oil inventories \(excluding the Strategic Petroleum Reserve\)(?:(?!\.\s).)*? to ([\d.]+) million barrels, (matching the five-year average|([\d.]+)% (above|below) the five-year average)\.",text,re.I))
+        # A second mention could be an alternative/contradictory value even
+        # when only one is parseable. Never select the first convenience match.
+        mentions=re.findall(r"Commercial crude oil inventories \(excluding the Strategic Petroleum Reserve\)",text,re.I)
+        if len(obs_matches)!=1 or len(crude_matches)!=1 or len(mentions)!=1:
+            return {**result,"reason":"AMBIGUOUS_OR_UNPARSEABLE_COMPARATOR"}
+        obs,crude=obs_matches[0],crude_matches[0]
         obs_date=datetime.strptime(obs.group(1),"%B %d, %Y").date()
         pct=0.0 if crude.group(2).lower().startswith("matching") else float(crude.group(3))*(1 if crude.group(4).lower()=="above" else -1)
-        if (obs_date!=observed or not math.isfinite(pct) or pct!=row["percent_vs_five_year_avg"] or float(crude.group(1))!=row["commercial_crude_million_bbl"]):
+        volume=float(crude.group(1))
+        claimed_pct=row["percent_vs_five_year_avg"];claimed_volume=row["commercial_crude_million_bbl"]
+        if (obs_date!=observed or not math.isfinite(pct) or not math.isfinite(volume) or volume<=0
+                or type(claimed_pct) not in (int,float) or type(claimed_volume) not in (int,float)
+                or pct!=claimed_pct or volume!=claimed_volume):
             return {**result,"reason":"SOURCE_CONTENT_MISMATCH"}
         return {**result,"scarcity_confirmed":pct<0,"reason":"BELOW_SEASONAL_AVERAGE" if pct<0 else "NOT_BELOW_SEASONAL_AVERAGE",
                 "release_date":str(latest),"observation_date":str(observed),"percent_vs_five_year_avg":pct,

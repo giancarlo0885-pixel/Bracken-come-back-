@@ -38,3 +38,34 @@ missing/stale evidence, duplicate release, or mismatch fails closed; a below
 average reading is only scarcity context and never grants XLE execution.
 This text-only helper is not a PDF historian; historical monthly archive
 coverage is documented separately. Sector replay excludes XLE regardless.
+
+## Integrity-only follow-up (v2)
+
+The fixed 4,778 exchange dates (2008-01-02–2026-12-29) are pinned in
+research_data/xnys_sessions_2008_2026.txt, SHA256
+29e073016773d0c3dd2387fee630891daae0a234280b791c509623f2cb8a75f9.
+The source data calendar was independently cross-checked against
+exchange_calendars 4.13.4 XNYS; no runtime dependency was added. Every
+fund must match the exact session list, including exchange special
+closures. The three segment open boundaries are fixed exactly:
+2010-01-04–2017-12-29 (2013 sessions), 2018-01-02–2025-12-31 (2011),
+2026-01-02–2026-12-29 (249). No common-day omissions, synthetic holidays,
+or shifted endpoints are accepted. This corrects data integrity, not selection.
+
+Additional reporting includes per-starting-NAV market P&L, actual modeled
+cash interest, traded notional and fee reconciliation; market P&L plus
+cash interest less fees must equal net result. Max open position and min
+open cash (before/after rebalance and next-open mark) are observed drift,
+not continuous exposure limits. The sizing rule controls individual sleeve
+volatility, not correlated portfolio volatility. Idle cash still earns zero;
+fixed 4% cash is an explicit modeled opportunity-cost hurdle, not an
+investable historical cash return or credit to idle cash.
+
+EIA diagnostic refuses multiple or cross-sentence crude comparators and
+multiple observation dates (even if hashes match supplied original bytes).
+Local hashes protect supplied bytes, not independently authenticate the
+provider; acquisition provenance remains external, and missing latest
+release cannot be inferred from an incomplete archive. Always watch-only.
+
+No strategy score thresholds, selection, rebalance, cost assumptions, or
+risk parameters were changed in this audit.

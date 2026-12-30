@@ -57,7 +57,7 @@ def test_model_governance_requires_multi_symbol_passing_evidence(monkeypatch):
         "expected_calibration_error": 0.05,
         "directional_accuracy": 0.60,
         "beats_all_baselines": True,
-        "heldout_cost_evidence": {"protocol": "heldout_cost_v2", "passed": True, "chronological": True, "coverage": 1.0, "eligible": 100, "trades": 30, "history_digest": "a"*64, "opportunities": 100, "cost_provenance": "stress_assumption_not_fills", "cost_assumption_pct": 2.0, "net_return_sum_pct": {"candidate": 10, "cash": 0, "buy_hold": 1, "coin_flip": 0, "base_rate": 1, "previous_direction": 1, "momentum_5": 1}},
+        "heldout_cost_evidence": {"protocol": "heldout_cost_v2", "passed": True, "chronological": True, "coverage": 1.0, "eligible": 100, "trades": 30, "history_digest": "a"*64, "opportunities": 100, "cost_provenance": "stress_assumption_not_fills", "cost_assumption_pct": 2.0, "decision_anchor": 239, "decision_stride": 24, "holdout_step": 24, "horizon_bars": 3, "calibration": {"sample_count":100,"brier_score":.18,"brier_skill_score":.1,"expected_calibration_error":.05,"directional_accuracy":.60}, "benchmark_calibration": {k:{"sample_count":100,"brier_score":.25} for k in ("coin_flip","base_rate","previous_direction","momentum_5")}, "net_return_sum_pct": {"candidate": 10, "cash": 0, "buy_hold": 1, "coin_flip": 0, "base_rate": 1, "previous_direction": 1, "momentum_5": 1}},
     }
     leakage = {"strict_ordering": True, "future_mutation_probe": {"ok": True}}
     evidence = [

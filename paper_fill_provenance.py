@@ -297,6 +297,18 @@ def attach_exact_fill_lot_evidence(
         matches = matches and all(close(row.get(k), stored.get(k), quantity=k == "quantity") for k in numeric)
         matches = matches and all(_time(row.get(k)) == _time(stored.get(k)) for k in ("entry_time", "exit_time"))
         matches = matches and _same_json(row.get("feature_snapshot"), stored.get("feature_snapshot"))
+        # Projection-only accounting callers may omit cohort metadata.
+        # Whenever supplied, a caller's strategy/decision timestamp must
+        # match the durable ledger; otherwise it could contaminate research
+        # despite correct prices and lot identities.
+        for field in ("strategy", "decision_timestamp"):
+            if field in row and matches:
+                supplied, durable = row.get(field), stored.get(field)
+                if field=="decision_timestamp" and (supplied is not None or durable is not None):
+                    supplied_time, durable_time = _time(supplied), _time(durable)
+                    matches = supplied_time is not None and durable_time is not None and supplied_time == durable_time
+                else:
+                    matches = supplied == durable
         if not matches or not _valid_link(a, fill, order, execution, stored, lot, evidence.get("total_quantity"), evidence.get("total_fee"), evidence.get("total_gross_pnl"), evidence.get("lot_closed_quantity")):
             result.append(row)
             continue

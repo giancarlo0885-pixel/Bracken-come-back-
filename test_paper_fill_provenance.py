@@ -127,3 +127,15 @@ def test_supplied_features_cannot_replace_persisted_entry_evidence(source):
     allocation["ledger"]["feature_snapshot"] = {"entry": {"edge": 1}}
     row["feature_snapshot"] = source
     assert not _verified(attach_exact_fill_lot_evidence([row], [allocation])[0])
+
+@pytest.mark.parametrize("field,wrong",[("strategy","invented"),("decision_timestamp","2026-09-23T00:00:00+00:00")])
+def test_supplied_cohort_metadata_must_match_durable_ledger(field,wrong):
+    row,allocation=_linked_close()
+    row[field]=wrong
+    assert not _verified(attach_exact_fill_lot_evidence([row],[allocation])[0])
+
+def test_equivalent_decision_timestamp_representation_accepted():
+    row,allocation=_linked_close()
+    row["decision_timestamp"]=row["entry_time"]
+    allocation["ledger"]["decision_timestamp"]=row["entry_time"].isoformat()
+    assert _verified(attach_exact_fill_lot_evidence([row],[allocation])[0])

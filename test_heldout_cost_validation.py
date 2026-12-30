@@ -69,3 +69,21 @@ def test_holdout_aligns_to_forecast_decision_lattice(min_history,stride,horizon)
     assert result["holdout_step"] % stride == 0
     assert result["holdout_step"] >= horizon+1
     assert not result["passed"]  # correct scheduling alone never grants economic approval.
+
+
+def test_heldout_pass_flag_cannot_replace_numeric_calibration():
+    e={"protocol":"heldout_cost_v2","passed":True,"chronological":True,"coverage":1,"eligible":100,
+       "trades":30,"history_digest":"a"*64,"opportunities":100,"cost_provenance":"stress_assumption_not_fills","cost_assumption_pct":2.,
+       "net_return_sum_pct":{"candidate":10,"cash":0,"buy_hold":1,"coin_flip":1,"base_rate":1,"previous_direction":1,"momentum_5":1},
+       "decision_anchor":239,"decision_stride":24,"holdout_step":24,"horizon_bars":3,
+       "calibration":{"sample_count":100,"brier_score":.18,"brier_skill_score":.1,"expected_calibration_error":.05,"directional_accuracy":.6},
+       "benchmark_calibration":{k:{"sample_count":100,"brier_score":.25} for k in ("coin_flip","base_rate","previous_direction","momentum_5")}}
+    assert valid_heldout_evidence({"heldout_cost_evidence":e})
+    e["calibration"]["brier_score"]=.3
+    assert not valid_heldout_evidence({"heldout_cost_evidence":e})
+    e["calibration"]["brier_score"]=.18
+    e["holdout_step"]=5
+    assert not valid_heldout_evidence({"heldout_cost_evidence":e})
+    e["holdout_step"]=24
+    del e["calibration"]
+    assert not valid_heldout_evidence({"heldout_cost_evidence":e})

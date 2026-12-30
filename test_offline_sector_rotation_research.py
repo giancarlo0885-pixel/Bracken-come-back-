@@ -6,7 +6,7 @@ import pytest
 import offline_sector_rotation_research as r
 
 def sample():
-    idx=pd.bdate_range("2008-01-02","2026-12-29")
+    idx=r.expected_sessions()
     result={}
     for i,s in enumerate(r.SYMBOLS):
         p=100*np.exp(np.arange(len(idx))*(.0004+i*.00004)+.02*np.sin(np.arange(len(idx))/11))
@@ -60,3 +60,29 @@ def test_loader_rejects_hash_and_gap(tmp_path):
     with pytest.raises(ValueError,match="hash"):r.load_input(path,manifest)
     f["XLK"]=f["XLK"].iloc[1:];write()
     with pytest.raises(ValueError,match="calendar"):r.load_input(path,manifest)
+
+
+@pytest.mark.parametrize("bad_date",["2017-12-29","2020-07-06"])
+def test_common_missing_session_rejected(bad_date):
+    f=sample()
+    for s in f: f[s]=f[s].drop(pd.Timestamp(bad_date))
+    with pytest.raises(ValueError,match="exact XNYS"):r.validate_calendar(f)
+
+def test_common_fabricated_holiday_rejected():
+    f=sample()
+    # July 4, 2024 was an NYSE closure, but ordinary weekday.
+    holiday=pd.Timestamp("2024-07-04")
+    assert holiday not in f["SPY"].index
+    for s in f:
+        fake=f[s].iloc[[100]].copy();fake.index=pd.DatetimeIndex([holiday]);f[s]=pd.concat([f[s],fake]).sort_index()
+    with pytest.raises(ValueError,match="exact XNYS"):r.validate_calendar(f)
+
+def test_accounting_reconciliation_and_drift_telemetry():
+    f=sample(); p=r.signal_weights(f)
+    z=r.simulate(f,"rotation",r.SEGMENTS["development"],r.BASE,p)
+    assert z["net_return"]==pytest.approx(z["market_pnl_per_starting_nav"]+z["cash_interest_per_starting_nav"]-z["fees"])
+    assert z["fees"]==pytest.approx(z["traded_notional_per_starting_nav"]*r.BASE)
+    assert z["cash_interest_per_starting_nav"]==0
+    assert z["cap_scope"]=="rebalance_target_only"
+    assert 0<=z["min_open_cash_fraction"]<=1
+    assert 0<=z["max_open_position_weight"]<=1

@@ -197,27 +197,55 @@ def heldout_cost_evidence(history, records, *, minimum_history_bars, horizon_bar
 
 
 def valid_heldout_evidence(metrics):
+    """Verify persisted heldout evidence, not just its caller-supplied pass flag."""
+    if not isinstance(metrics, dict):
+        return False
     evidence = metrics.get("heldout_cost_evidence")
     if not isinstance(evidence, dict):
         return False
+    def finite(v):
+        try:
+            return type(v) in (int, float) and math.isfinite(v)
+        except (ValueError, OverflowError):
+            return False
+    def integer(v):
+        return finite(v) and int(v) == v
     net = evidence.get("net_return_sum_pct")
     if not isinstance(net, dict) or set(net) != {"candidate", "cash", "buy_hold", "coin_flip", "base_rate", "previous_direction", "momentum_5"}:
         return False
-    if not all(not isinstance(v, bool) and math.isfinite(_finite(v, float("nan"))) for v in net.values()):
+    if not all(finite(v) for v in net.values()) or net["cash"] != 0:
         return False
-    if float(net["candidate"]) <= max(float(v) for k,v in net.items() if k != "candidate"):
+    if net["candidate"] <= max(v for k,v in net.items() if k!="candidate"):
         return False
-    return (isinstance(evidence, dict) and evidence.get("protocol") == VALIDATION_PROTOCOL
-            and evidence.get("passed") is True and evidence.get("chronological") is True
-            and .8 <= _finite(evidence.get("coverage"), -1) <= 1
-            and evidence.get("cost_provenance") == "stress_assumption_not_fills"
-            and _finite(evidence.get("cost_assumption_pct"), 0) >= 1
-            and _finite(evidence.get("eligible"), -1) >= max(30, int(os.getenv("CAPITAL_MIN_WALK_FORWARD_SAMPLES", "100")))
-            and 30 <= _finite(evidence.get("trades"), -1) <= _finite(evidence.get("eligible"), -1)
-            and _finite(evidence.get("eligible"), -1) <= _finite(evidence.get("opportunities"), -1)
-            and abs(_finite(evidence.get("coverage"), -1) - _finite(evidence.get("eligible"), 0) / max(1, _finite(evidence.get("opportunities"), 0))) < 1e-9
-            and isinstance(evidence.get("history_digest"), str) and len(evidence["history_digest"]) == 64)
-
+    eligible, opportunities, trades = (evidence.get(k) for k in ("eligible","opportunities","trades"))
+    coverage, cost = (evidence.get(k) for k in ("coverage","cost_assumption_pct"))
+    if not all(integer(v) for v in (eligible,opportunities,trades)) or not all(finite(v) for v in (coverage,cost)):
+        return False
+    anchor,stride,step,horizon=(evidence.get(k) for k in ("decision_anchor","decision_stride","holdout_step","horizon_bars"))
+    if not all(integer(v) for v in (anchor,stride,step,horizon)) or anchor<0 or stride<=0 or horizon<=0 or step<horizon+1 or step%stride:
+        return False
+    calibration=evidence.get("calibration")
+    benchmarks=evidence.get("benchmark_calibration")
+    names={"coin_flip","base_rate","previous_direction","momentum_5"}
+    if not isinstance(calibration,dict) or not isinstance(benchmarks,dict) or set(benchmarks)!=names:
+        return False
+    brier,ece,skill,accuracy=(calibration.get(k) for k in ("brier_score","expected_calibration_error","brier_skill_score","directional_accuracy"))
+    if not all(finite(v) for v in (brier,ece,skill,accuracy)) or calibration.get("sample_count")!=eligible:
+        return False
+    if not (0<=brier<=1 and 0<=ece<=float(os.getenv("CAPITAL_MAX_ECE",".12"))
+            and float(os.getenv("CAPITAL_MIN_BRIER_SKILL",".02"))<=skill<=1
+            and float(os.getenv("CAPITAL_MIN_DIRECTIONAL_ACCURACY",".52"))<=accuracy<=1):
+        return False
+    for item in benchmarks.values():
+        if not isinstance(item,dict) or not finite(item.get("brier_score")) or item.get("sample_count")!=eligible or not brier<item["brier_score"]<=1:
+            return False
+    digest=evidence.get("history_digest")
+    return (evidence.get("protocol")==VALIDATION_PROTOCOL and evidence.get("passed") is True
+            and evidence.get("chronological") is True
+            and .8<=coverage<=1 and evidence.get("cost_provenance")=="stress_assumption_not_fills"
+            and cost>=1 and eligible>=max(30,int(os.getenv("CAPITAL_MIN_WALK_FORWARD_SAMPLES","100")))
+            and 30<=trades<=eligible<=opportunities and abs(coverage-eligible/opportunities)<1e-9
+            and isinstance(digest,str) and len(digest)==64 and all(c in "0123456789abcdef" for c in digest))
 
 def temporal_leakage_probe(
     history: pd.DataFrame,
