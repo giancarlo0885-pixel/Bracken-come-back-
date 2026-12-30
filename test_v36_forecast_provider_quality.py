@@ -182,6 +182,14 @@ def test_forecast_gate_requires_matching_quote_identity_and_timestamp(monkeypatc
 
 
 def test_unsupported_provider_capability_enters_cooldown(monkeypatch):
+    # Inject isolated unit-layer storage; prior tests intentionally create
+    # shared cooldown/budget rows and must not suppress this simulated 403.
+    monkeypatch.setattr(provider_capabilities, "_load_persisted_cooldown", lambda *args: None)
+    monkeypatch.setattr(provider_capabilities, "_persist_capability", lambda *args, **kwargs: None)
+    monkeypatch.setattr(provider_router, "provider_cooldown_active_live", lambda *args: {"active": False})
+    monkeypatch.setattr(provider_router, "reserve_provider_budget_live", lambda *args, **kwargs: {"reserved": True})
+    provider_router._provider_cooldowns.clear()
+    provider_router._symbol_cooldowns.clear()
     provider_capabilities._cooldowns.clear()
     response = requests.Response()
     response.status_code = 403

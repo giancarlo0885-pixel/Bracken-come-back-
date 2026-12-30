@@ -30,6 +30,13 @@ class Response:
 
 @pytest.fixture(autouse=True)
 def alpha_env(monkeypatch):
+    # Unit cases exercise their own memory ledger; the shared-ledger case
+    # explicitly supplies its own fake connection. Do not reuse earlier tests'
+    # persistent daily usage when the full PostgreSQL suite is enabled.
+    import database
+    def no_shared_database():
+        raise RuntimeError("isolated unit-test memory ledger")
+    monkeypatch.setattr(database, "connect", no_shared_database)
     av.reset_state_for_tests()
     provider_router._symbol_cooldowns.clear()
     provider_router._provider_cooldowns.clear()

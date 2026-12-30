@@ -42,9 +42,30 @@ def test_unclosed_candle_removed():
     assert len(closed_validation_history(df,"5m")) == 1
 
 def test_legacy_positive_and_false_string_rejected():
-    assert not valid_heldout_evidence({"heldout_cost_evidence":{"protocol":"heldout_cost_v1","passed":"false"}})
+    assert not valid_heldout_evidence({"heldout_cost_evidence":{"protocol":"heldout_cost_v2","passed":"false"}})
     now=datetime.now(timezone.utc)
     rows=[dict(model="m",model_version="v",symbol=s,run_id=s,created_at=now,status="PASS",
                metrics=dict(brier_skill_score=.2,expected_calibration_error=.01,directional_accuracy=.6,beats_all_baselines=True),
                leakage_checks=dict(strict_ordering=True,future_mutation_probe=dict(ok=True))) for s in ("A","B","C")]
     assert not assess_model_evidence("m","v",rows,current_status="shadow",now=now).eligible_for_approval
+
+
+@pytest.mark.parametrize("min_history,stride,horizon", [(90,5,3),(240,24,3),(60,2,5),(60,1,5)])
+def test_holdout_aligns_to_forecast_decision_lattice(min_history,stride,horizon):
+    n=5000
+    prices=[100+i*.001 for i in range(n)]
+    df=pd.DataFrame({"Open":prices,"Close":prices},
+                    index=pd.date_range("2025-01-01",periods=n,freq="5min",tz="UTC"))
+    positions=range(min_history-1,n-horizon,stride)
+    records=[{"decision_position":i,"probability_up":.95,
+              "predicted_move_pct":3,"realized_move_pct":.01}
+             for i in positions]
+    result=heldout_cost_evidence(df,records,minimum_history_bars=min_history,
+                                 horizon_bars=horizon,stride=stride,
+                                 asset_class="crypto",source_interval="5m")
+    assert result["opportunities"] > 0
+    assert result["coverage"] == 1.0
+    assert (df.index.get_loc(pd.Timestamp(result["holdout_start"]))-(min_history-1)) % stride == 0
+    assert result["holdout_step"] % stride == 0
+    assert result["holdout_step"] >= horizon+1
+    assert not result["passed"]  # correct scheduling alone never grants economic approval.

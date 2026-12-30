@@ -81,6 +81,11 @@ def test_cache_hit_consumes_zero_provider_budget(monkeypatch):
 
 
 def test_rate_limited_provider_enters_cooldown(monkeypatch):
+    # This assertion is for the process-local fallback, not shared DB cooldown.
+    # Dedicated PostgreSQL budget tests exercise the durable provider markers.
+    monkeypatch.setattr(provider_router, "provider_cooldown_active_live", lambda *args: {"active": False})
+    monkeypatch.setattr(provider_router, "mark_provider_cooldown_live", lambda *args, **kwargs: None)
+    monkeypatch.setattr(provider_router, "reserve_provider_budget_live", lambda *args, **kwargs: {"reserved": True})
     provider_router._provider_cooldowns.clear()
 
     class Settings:

@@ -535,7 +535,7 @@ def test_postgres_forecast_validation_retention_keeps_newest_rows():
     with database.connect() as conn:
         for idx in range(6):
             conn.execute(
-                "INSERT INTO forecast_validation (symbol,asset_class,created_at) VALUES (%s,'stock',%s)",
+                "INSERT INTO forecast_validation (symbol,asset_class,source_interval,model,created_at) VALUES (%s,'stock','1d','retention-test',%s)",
                 (f"FVAL{idx}", now),
             )
     original = database.DATABASE_RETENTION_POLICIES["forecast_validation"]

@@ -112,7 +112,7 @@ def _benchmark_payload(records: list[dict[str, Any]], field: str) -> dict[str, A
     return _metric_payload(converted)
 
 
-VALIDATION_PROTOCOL = "heldout_cost_v1"
+VALIDATION_PROTOCOL = "heldout_cost_v2"
 
 
 def closed_validation_history(history, interval):
@@ -127,8 +127,13 @@ def heldout_cost_evidence(history, records, *, minimum_history_bars, horizon_bar
     """Research screen, never fills. Fixed last half, non-overlapping labels,
     next-bar entry rather than the decision close, identical periods/costs
     for all benchmarks. Missing bars/forecasts count against coverage."""
-    start = max(minimum_history_bars - 1, len(history) // 2)
-    step = max(stride, horizon_bars + 1)
+    # Match the evaluator's decision lattice: anchor + k*stride.
+    # Round the holdout boundary up to the next scheduled decision and
+    # skip a whole number of scheduled decisions until labels cannot overlap.
+    anchor = minimum_history_bars - 1
+    start = max(anchor, len(history) // 2)
+    start += (anchor - start) % stride
+    step = ((horizon_bars + stride) // stride) * stride
     positions = list(range(start, len(history) - horizon_bars, step))
     by_pos = {item["decision_position"]: item for item in records}
     costs = 2.0 if asset_class == "crypto" else 1.0
@@ -186,7 +191,9 @@ def heldout_cost_evidence(history, records, *, minimum_history_bars, horizon_bar
             "net_return_sum_pct": sums, "calibration": calibration,
             "benchmark_calibration": benchmark_calibration,
             "chronological": bool(chronological), "holdout_start": str(index[start]) if start < len(index) else None,
-            "holdout_end": str(index[-1]), "history_digest": identity}
+            "holdout_end": str(index[-1]) if len(index) else None,
+            "decision_anchor": anchor, "decision_stride": stride, "holdout_step": step,
+            "horizon_bars": horizon_bars, "history_digest": identity}
 
 
 def valid_heldout_evidence(metrics):

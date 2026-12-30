@@ -1,4 +1,4 @@
-# Research validation protocol (heldout_cost_v1)
+# Research validation protocol (heldout_cost_v2)
 
 The capital evidence worker and standalone walk-forward evaluator record a
 cost-inclusive historical research screen in the existing run JSON. Earlier
@@ -12,7 +12,9 @@ validation runs are preserved but cannot meet the new qualification gate.
 * Each decision forecast sees only its history prefix, with inner model
   training/selection performed by the existing predictor. Evaluation uses the
   last half of the history, spaced at least one more than the horizon to avoid
-  overlap. This is an online walk-forward simulation, **not** a permanent
+  overlap. The start is aligned to the original forecast schedule, and
+  the scoring interval is a whole multiple of the forecast stride.
+  Earlier v1 evidence is no longer eligible. This is an online walk-forward simulation, **not** a permanent
   preregistered prospective untouched test set.
 * Model price forecasts are calibrated against their stated direction horizon.
   For economics, entry is the next bar's open and exit the horizon bar's close.

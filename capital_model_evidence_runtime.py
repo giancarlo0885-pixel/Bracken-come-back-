@@ -83,7 +83,7 @@ def _recent_evidence(model: str, model_version: str) -> dict[str, int]:
             FROM walk_forward_validation_runs
             WHERE model=%s AND COALESCE(model_version,'')=COALESCE(%s,'')
               AND created_at >= %s
-              AND metrics->'heldout_cost_evidence'->>'protocol'='heldout_cost_v1'
+              AND metrics->'heldout_cost_evidence'->>'protocol'='heldout_cost_v2'
             """,
             (model, model_version, cutoff.isoformat()),
         ) or {}
