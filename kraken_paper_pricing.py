@@ -11,7 +11,8 @@ import json
 import os
 import logging
 
-from coinbase_paper_pricing import PaperPricing, FEE, paper_context_enabled
+from coinbase_paper_pricing import PaperPricing, FEE, paper_context_enabled, now_utc
+from price_pipeline_timing import BoundedPhaseTiming
 from kraken_research_data import ResearchUnavailable
 from kraken_reference_book import (SOURCE as REFERENCE_SOURCE, DEPTH, book_checksum,
                                    exact_decimal, timestamp, fresh)
@@ -135,6 +136,24 @@ def validate_kraken_book(symbol, reference, rules, metadata_received_at, now):
 class KrakenPaperPricing(PaperPricing):
     source = SOURCE
 
+    def __init__(self, data=None, reference=None, clock=now_utc, publish=True):
+        # The worker keeps one read-only session rather than performing a new
+        # PostgreSQL handshake per authenticity check. Every check still reads
+        # the current elected publisher row; injected readers remain supported.
+        self._reference_reader = None
+        if reference is None:
+            from kraken_reference_runtime import ReferenceStateReader
+            self._reference_reader = ReferenceStateReader(clock=clock)
+            reference = self._reference_reader
+        super().__init__(data, reference, clock, publish)
+        self._quote_timing = BoundedPhaseTiming(log, "KRAKEN PAPER QUOTE TIMING",
+            ("lock_wait", "initial_reference", "metadata", "current_reference",
+             "receipt", "shadow_observation", "health_submission"))
+
+    def close_reference_reader(self):
+        if self._reference_reader is not None:
+            self._reference_reader.close()
+
     def available(self):
         return enabled()
 
@@ -176,46 +195,58 @@ class KrakenPaperPricing(PaperPricing):
         symbol = str(symbol).upper().strip()
         if not self.available():
             return None
-        with self.lock:
-            try:
-                state = self.reference()
-                if not state.get('connected') or symbol not in state.get('subscribed_symbols', []):
-                    raise ResearchUnavailable('KRAKEN_CONNECTED_SNAPSHOT_REQUIRED')
-                reference = state.get('quotes', {}).get(symbol)
-                if not reference:
-                    raise ResearchUnavailable('NO_FRESH_KRAKEN_BOOK')
-                # Existing bounded HTTP cache and shared allowance apply only to
-                # instrument metadata. Tick pricing uses the one elected feed.
-                with self.data.lock:
-                    metadata = self.data.instruments()
-                    rules = validate_rules(symbol, metadata)
-                    metadata_received = self.data.last_receipt.isoformat()
-                current = self.reference()
-                reference = current.get('quotes', {}).get(symbol)
-                if not current.get('connected') or not reference:
-                    raise ResearchUnavailable('KRAKEN_CONNECTED_SNAPSHOT_REQUIRED')
-                quote = validate_kraken_book(symbol, reference, rules, metadata_received, self.clock())
-                self.receipts = {k: v for k, v in self.receipts.items()
-                                 if (self.clock()-timestamp(v['received_at'])).total_seconds() <= 5}
-                self.receipts[quote['quote_id']] = deepcopy(quote)
+        timing = self._quote_timing.start("lock_wait")
+        status = "UNAVAILABLE"
+        try:
+            with self.lock:
                 try:
-                    from paper_regime_economics_shadow import observe_paper_quote
-                    observe_paper_quote(self, quote)
-                except Exception:
-                    pass  # Measurement cannot grant execution authority.
-                self.last_health[symbol] = {'status': 'VALID_PAPER_PRICE',
-                    'quote_timestamp': quote['quote_timestamp'], 'quote_id': quote['quote_id'],
-                    'execution_authority': 'PAPER_SIMULATION_ONLY', 'checksum_status': 'VALID',
-                    'independent_validation': quote['independent_validation']}
-                return deepcopy(quote)
-            except Exception as exc:
-                if len(self.last_health) >= 8 and symbol not in self.last_health:
-                    self.last_health.pop(next(iter(self.last_health)))
-                self.last_health[symbol] = {'status': 'UNAVAILABLE',
-                    'reason': str(exc) if isinstance(exc, ResearchUnavailable) else type(exc).__name__}
-                return None
-            finally:
-                self._publish_health()
+                    timing.enter("initial_reference")
+                    state = self.reference()
+                    if not state.get('connected') or symbol not in state.get('subscribed_symbols', []):
+                        raise ResearchUnavailable('KRAKEN_CONNECTED_SNAPSHOT_REQUIRED')
+                    reference = state.get('quotes', {}).get(symbol)
+                    if not reference:
+                        raise ResearchUnavailable('NO_FRESH_KRAKEN_BOOK')
+                    # Existing bounded HTTP cache and shared allowance apply only to
+                    # instrument metadata. Tick pricing uses the one elected feed.
+                    timing.enter("metadata")
+                    with self.data.lock:
+                        metadata = self.data.instruments()
+                        rules = validate_rules(symbol, metadata)
+                        metadata_received = self.data.last_receipt.isoformat()
+                    timing.enter("current_reference")
+                    current = self.reference()
+                    reference = current.get('quotes', {}).get(symbol)
+                    if not current.get('connected') or not reference:
+                        raise ResearchUnavailable('KRAKEN_CONNECTED_SNAPSHOT_REQUIRED')
+                    timing.enter("receipt")
+                    quote = validate_kraken_book(symbol, reference, rules, metadata_received, self.clock())
+                    self.receipts = {k: v for k, v in self.receipts.items()
+                                     if (self.clock()-timestamp(v['received_at'])).total_seconds() <= 5}
+                    self.receipts[quote['quote_id']] = deepcopy(quote)
+                    timing.enter("shadow_observation")
+                    try:
+                        from paper_regime_economics_shadow import observe_paper_quote
+                        observe_paper_quote(self, quote)
+                    except Exception:
+                        pass  # Measurement cannot grant execution authority.
+                    self.last_health[symbol] = {'status': 'VALID_PAPER_PRICE',
+                        'quote_timestamp': quote['quote_timestamp'], 'quote_id': quote['quote_id'],
+                        'execution_authority': 'PAPER_SIMULATION_ONLY', 'checksum_status': 'VALID',
+                        'independent_validation': quote['independent_validation']}
+                    status = "CAPTURED"
+                    return deepcopy(quote)
+                except Exception as exc:
+                    if len(self.last_health) >= 8 and symbol not in self.last_health:
+                        self.last_health.pop(next(iter(self.last_health)))
+                    self.last_health[symbol] = {'status': 'UNAVAILABLE',
+                        'reason': str(exc) if isinstance(exc, ResearchUnavailable) else type(exc).__name__}
+                    return None
+                finally:
+                    timing.enter("health_submission")
+                    self._publish_health()
+        finally:
+            timing.finish(status)
 
     def authentic(self, quote, symbol):
         if not super().authentic(quote, symbol):
@@ -225,8 +256,13 @@ class KrakenPaperPricing(PaperPricing):
         try:
             state = self.reference()
             current = state.get('quotes', {}).get(symbol, {})
+            now = self.clock()
+            # The read itself may consume the original receipt's validity.
+            # A newer same-session book cannot renew a previously minted quote.
             return (state.get('connected') is True and current.get('checksum_status') == 'VALID'
                     and current.get('session_id') == quote.get('session_id')
-                    and fresh(timestamp(current['quote_timestamp']), timestamp(current['received_at']), self.clock()))
+                    and fresh(timestamp(current['quote_timestamp']), timestamp(current['received_at']), now)
+                    and 0 <= (now-timestamp(quote['quote_timestamp'])).total_seconds() <= 5
+                    and 0 <= (now-timestamp(quote['received_at'])).total_seconds() <= 5)
         except (ValueError, KeyError, TypeError, AttributeError):
             return False

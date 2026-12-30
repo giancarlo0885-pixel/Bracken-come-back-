@@ -182,3 +182,51 @@ def test_forecasts_and_abstentions_are_committed_to_brain_exactly_once(pg):
         reader.execute('BEGIN READ ONLY')
         assert committed_receipt(reader)['matched']==2
         reader.execute('ROLLBACK')
+
+
+def test_reused_paper_reference_reader_is_read_only_and_sees_new_committed_state(pg):
+    import database
+    from psycopg import errors
+    from psycopg.pq import TransactionStatus
+    from kraken_reference_runtime import ReferenceStateReader
+    from test_kraken_paper_pricing import source
+
+    connections = []
+    payload = source()
+    with pg() as owner:
+        search_path = owner.execute("SHOW search_path").fetchone()["search_path"]
+
+        def factory():
+            conn = database.open_reference_read_connection()
+            # Keep the real reader's startup read-only and timeout settings;
+            # restrict the test to the disposable schema created by the fixture.
+            conn.execute("SELECT set_config('search_path', %s, false)", (search_path,))
+            connections.append(conn)
+            return conn
+
+        reader = ReferenceStateReader(factory, clock=lambda: NOW)
+        try:
+            write_state(owner, payload, NOW)
+            first = reader()
+            assert first["quotes"]["BTC-USD"]
+            conn = connections[0]
+            assert conn.autocommit is True
+            assert conn.execute("SHOW default_transaction_read_only").fetchone()["default_transaction_read_only"] == "on"
+            assert conn.execute("SHOW statement_timeout").fetchone()["statement_timeout"] == "2s"
+            assert conn.info.transaction_status == TransactionStatus.IDLE
+            with pytest.raises(errors.ReadOnlySqlTransaction):
+                write_state(conn, payload, NOW)
+            assert conn.info.transaction_status == TransactionStatus.IDLE
+
+            # A concurrent writer's committed update is visible without opening
+            # another read session or letting an old result authorize pricing.
+            owner.execute("BEGIN")
+            write_state(owner, {**payload, "connected": False}, NOW)
+            assert reader()["quotes"]["BTC-USD"]  # uncommitted change not yet visible
+            owner.execute("COMMIT")
+            assert not reader()["quotes"]
+            assert len(connections) == 1
+            assert conn.info.transaction_status == TransactionStatus.IDLE
+        finally:
+            reader.close()
+        assert conn.closed

@@ -13,6 +13,8 @@ import time
 
 import websocket
 
+from price_pipeline_timing import BoundedPhaseTiming
+
 from kraken_reference_book import (BookIntegrityError, ReferenceBooks, SYMBOLS, SOURCE,
                                    MAX_AGE, MAX_ALIGNMENT, compare_reference, fresh, timestamp)
 
@@ -120,6 +122,78 @@ def read_kraken_reference_state():
         pass
     return {"provider": SOURCE, "status": "UNAVAILABLE_OR_DISABLED", "quotes": {},
             "execution_authority": "NONE", "broker_submission": "NONE"}
+
+
+
+def _unavailable_reference():
+    return {"provider": SOURCE, "status": "UNAVAILABLE_OR_DISABLED", "quotes": {},
+            "execution_authority": "NONE", "broker_submission": "NONE"}
+
+
+class ReferenceStateReader:
+    """One reusable connection, a fresh elected-publisher read on every call.
+
+    Never reuse a cached price, time, or session; an unavailable DB/row is
+    unavailable evidence. Access is serialized across the worker's scan threads.
+    Each autocommit read obtains its own read-only transaction snapshot.
+    """
+    def __init__(self, connect_factory=None, clock=utc_now):
+        if connect_factory is None:
+            from database import open_reference_read_connection
+            connect_factory = open_reference_read_connection
+        self._connect = connect_factory
+        self._clock = clock
+        self._lock = threading.Lock()
+        self._conn = None
+        self._closed = False
+        self._timing = BoundedPhaseTiming(log, "KRAKEN REFERENCE READ TIMING",
+            ("lock_wait", "connect", "select", "revalidate"))
+
+    def _discard(self):
+        conn, self._conn = self._conn, None
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    def close(self):
+        with self._lock:
+            self._closed = True
+            self._discard()
+
+    def __call__(self):
+        timing = self._timing.start("lock_wait")
+        status = "UNAVAILABLE"
+        reused = False
+        try:
+            with self._lock:
+                if self._closed:
+                    return _unavailable_reference()
+                try:
+                    if (self._conn is None or self._conn.closed or self._conn.broken):
+                        self._discard()
+                        timing.enter("connect")
+                        self._conn = self._connect()
+                    else:
+                        reused = True
+                    # The connection opens with server-enforced READ ONLY and
+                    # autocommit. No stale snapshot or transaction survives.
+                    timing.enter("select")
+                    row = self._conn.execute(
+                        "SELECT updated_at,payload FROM kraken_reference_state WHERE id=1").fetchone()
+                    timing.enter("revalidate")
+                    if row:
+                        result = display_state(row["payload"], row["updated_at"], self._clock())
+                        status = "READ_OK"
+                        return result
+                except Exception:
+                    # Never retry/return a previous receipt after an error. Only
+                    # the next invocation may establish a new connection.
+                    self._discard()
+                return _unavailable_reference()
+        finally:
+            timing.finish(status, connection_reused=reused)
 
 
 class _PublicationTiming:

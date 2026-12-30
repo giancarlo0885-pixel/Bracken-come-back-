@@ -154,4 +154,10 @@ if __name__ == "__main__":
         emit_paper_accounting_reconciliation("crypto")
         from paper_trade_evidence_audit import emit_trade_evidence_audit
         emit_trade_evidence_audit("crypto")
-    market_worker.run_worker("crypto")
+    try:
+        market_worker.run_worker("crypto")
+    finally:
+        pricing = getattr(market_worker, "_coinbase_paper_pricing", None)
+        close = getattr(pricing, "close_reference_reader", None)
+        if callable(close):
+            close()

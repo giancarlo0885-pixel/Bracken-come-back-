@@ -125,3 +125,38 @@ No fresh valid book, wrong history provider, armed runtime or existing forecast
 continues to fail closed. Model/forecast persistence and final execution guards
 still run normally. `test_paper_quote_analysis_handoff.py` reproduces delayed
 analysis and verifies stale-source, existing-forecast and Yahoo boundaries.
+
+## Reference read latency
+
+The Kraken paper adapter owns one bounded, synchronized PostgreSQL reader
+connection for its lifetime. It uses server-default read-only transactions,
+autocommit, a three-second connection timeout and the existing two-second
+statement timeout. Unlike the previous connect/commit/close on every reference
+check, this path reuses the connection but not the data: every call still reads
+the current committed elected-publisher singleton. Web/diagnostic readers,
+publisher election, wire feed, checksum and publication semantics are unchanged.
+If a read or connection fails, discard it, return unavailable and permit a new
+connection only on the next invocation; never fall back to a prior snapshot.
+The worker closes the reader on shutdown. No new table, provider request,
+WebSocket, credential or order authority is introduced.
+
+A slow reference read can itself consume the receipt's lifetime. The adapter
+therefore rechecks both ORIGINAL exchange/local receipt timestamps after the
+read, in addition to the existing pre-read receipt, identity, integrity and
+session checks. A newer same-session book never rejuvenates an old quote.
+The existing five-second receipt limit and other thresholds remain unchanged.
+
+The bounded `KRAKEN REFERENCE READ TIMING` and `KRAKEN PAPER QUOTE TIMING`
+records separate connection reuse, lock wait, SELECT/decode, metadata, receipt,
+shadow observation and health-submission wall phases. Each stream emits at most
+one sample per 30 seconds; these are timings before log emission, not proof of
+server-side latency or eligibility. They contain no prices or credentials and
+do not enter execution decisions.
+
+Offline regression: `test_kraken_reference_reader.py` injects handshake/query
+delay, live row changes, read/connect failures, a new session, shutdown and
+receipt expiry during authentication. An additional disposable PostgreSQL test
+in `test_kraken_reference_pg.py` verifies server-enforced read-only settings,
+idle-between-reads state and visibility of later committed publisher updates.
+Do not deploy solely to test this change. No positive trading edge or
+profitability is established by reducing the quote transport overhead.

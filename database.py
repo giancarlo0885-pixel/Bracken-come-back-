@@ -75,6 +75,23 @@ def connect() -> Iterator[Connection]:
         conn.close()
 
 
+def open_reference_read_connection() -> Connection:
+    """Open one dedicated read-only, autocommit connection for quote snapshots.
+
+    Each SELECT receives a new transaction/snapshot. Do not share this connection
+    with a writer or leave a transaction open between quote checks.
+    """
+    if psycopg is None:
+        raise RuntimeError("psycopg is not installed")
+    return psycopg.connect(
+        _database_url(),
+        row_factory=dict_row,
+        connect_timeout=3,
+        autocommit=True,
+        options="-c default_transaction_read_only=on -c statement_timeout=2000",
+    )
+
+
 TRANSIENT_DATABASE_ERROR_TEXT = (
     "database system is in recovery mode",
     "database system is not yet accepting connections",
