@@ -4,7 +4,7 @@ import json
 import math
 import logging
 import os
-from walk_forward_validation import valid_heldout_evidence
+from walk_forward_validation import heldout_scope_matches
 from typing import Any
 
 
@@ -75,7 +75,8 @@ def regime_validation_ok(signal: Any) -> tuple[bool, str]:
     for run in evidence[:1]:
         if str(run.get("status") or "").upper() != "PASS":
             continue
-        if not valid_heldout_evidence(_json(run.get("metrics"))):
+        if not heldout_scope_matches(_json(run.get("metrics")),model=model,model_version=version,
+                                     symbol=symbol,created_at=run.get("created_at")):
             continue
         regimes = _json(run.get("regime_metrics"))
         for regime, payload in regimes.items():

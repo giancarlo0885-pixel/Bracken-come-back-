@@ -55,7 +55,8 @@ def validate_book(symbol, data, received, reference, now):
             or type(data.get('sequence')) is not int or data['sequence'] < 0):
         raise ResearchUnavailable('INVALID_PRODUCT_BOOK')
     event=timestamp(data.get('time'))
-    if not fresh(event,received,now) or (now-received).total_seconds()>5 or (now-event).total_seconds()>5:
+    if (not fresh(event,received,now) or not 0 <= (now-received).total_seconds() <= 5
+            or not 0 <= (now-event).total_seconds() <= 5):
         raise ResearchUnavailable('STALE_PAPER_BOOK')
     sides={}
     for side in ('bids','asks'):
@@ -227,15 +228,18 @@ class PaperPricing(HealthPublication):
             if not original or original['symbol']!=symbol:return False
             if any(quote.get(k)!=v for k,v in original.items() if k!='price'):return False
             if quote.get('price')!=original['price']:
-                key=(quote.get('quote_id'),quote.get('paper_depth_side'),str(quote.get('paper_depth_order_value')))
-                fill=self.fill_receipts.get(quote.get('paper_fill_receipt_id'))
-                if (not fill or quote.get('price')!=fill['price'] or quote.get('paper_fill_price')!=fill['price']
-                        or quote.get('paper_depth_vwap')!=fill['vwap']
+                receipt=self.fill_receipts.get(quote.get('paper_fill_receipt_id'))
+                if (not receipt or receipt.get('original')!=original
+                        or str(quote.get('paper_depth_order_value'))!=receipt.get('order_value')
+                        or quote.get('paper_depth_side')!=receipt['fill'].side
+                        or quote.get('paper_original_price_quote')!=original
+                        or quote.get('price')!=receipt['price'] or quote.get('paper_fill_price')!=receipt['price']
+                        or quote.get('paper_depth_vwap')!=receipt['vwap']
                         or quote.get('paper_reference_price')!=original['price']):return False
             current=self.clock()
             return (fresh(timestamp(original['quote_timestamp']),timestamp(original['received_at']),current)
-                and (current-timestamp(original['quote_timestamp'])).total_seconds()<=5
-                and (current-timestamp(original['received_at'])).total_seconds()<=5)
+                and 0 <= (current-timestamp(original['quote_timestamp'])).total_seconds() <= 5
+                and 0 <= (current-timestamp(original['received_at'])).total_seconds() <= 5)
 
 
 def model_approved(symbol):
@@ -251,19 +255,33 @@ def model_approved(symbol):
     except Exception:return False,'MODEL_GOVERNANCE_UNAVAILABLE'
 
 
-def exact_forecast_link(symbol, signal_id, forecast_id):
+def exact_forecast_link(symbol, signal_id, forecast_id, quote):
     from database import rows
     from forecasting import active_crypto_model_identity
     model,version=active_crypto_model_identity()
     try:
-        records=rows("""SELECT f.created_at,f.source_quote_timestamp FROM forecasts f
+        records=rows("""SELECT f.created_at,f.source_quote_timestamp,s.details FROM forecasts f
             JOIN signals s ON s.id=f.signal_id AND s.market=f.market AND s.symbol=f.symbol
             WHERE f.forecast_id=%s AND f.signal_id::text=%s AND f.market='crypto' AND f.symbol=%s
               AND f.model=%s AND f.model_version=%s
               AND NULLIF(s.created_at,'')::timestamptz<=NOW()
               AND NULLIF(f.created_at,'')::timestamptz<=NOW() LIMIT 2""",
             (forecast_id,str(signal_id),symbol,model,version))
-        return len(records)==1 and timestamp(records[0]['source_quote_timestamp'])<=timestamp(records[0]['created_at'])
+        if len(records)!=1 or not isinstance(quote,dict):return False
+        record=records[0]
+        details=json.loads(record['details']) if isinstance(record['details'],str) else record['details']
+        reference=details.get('forecast_reference')
+        if not isinstance(reference,dict):return False
+        # The persisted signal includes the immutable reference generated
+        # before its own forecast. Matching timestamp alone is not identity:
+        # distinct books/sessions can have identical exchange timestamps.
+        expected={'bound_forecast_id':forecast_id,'quote_id':quote['quote_id'],
+                  'source_identity':quote['source_identity'],'provider':quote['provider'],
+                  'quote_timestamp':quote['quote_timestamp'],'received_at':quote['received_at'],
+                  'reference_price':float(exact_decimal(quote['mid_price']))}
+        return (all(reference.get(k)==v for k,v in expected.items())
+                and timestamp(record['source_quote_timestamp'])==timestamp(quote['quote_timestamp'])
+                and timestamp(record['source_quote_timestamp'])<=timestamp(record['created_at']))
     except Exception:return False
 
 
@@ -340,23 +358,43 @@ def install_paper_pricing(worker,provider=None):
                 if missing:return False,missing
                 approved,reason=model_approved(symbol)
                 if not approved:return False,reason
-                if not exact_forecast_link(symbol,value('signal_id'),value('forecast_id')):
+                if not exact_forecast_link(symbol,value('signal_id'),value('forecast_id'),quote_metadata):
                     return False,'ENTRY_FORECAST_LINK_INVALID'
-        return original_guard(market,symbol,price,signal,position,quote_metadata)
+        accepted,reason=original_guard(market,symbol,price,signal,position,quote_metadata)
+        # Governance, forecast and downstream DB checks may consume the
+        # five-second receipt lifetime. Revalidate immediately before return.
+        if accepted and (is_crypto(symbol) or str(market).lower()=='crypto'):
+            if not provider.authentic(quote_metadata,str(symbol).upper()):
+                return False,'PAPER_PRICE_UNVERIFIED_OR_STALE'
+        return accepted,reason
 
     def simulate(**kwargs):
         q=kwargs.get('quote') or {}
         if q.get('provider')!=provider.source:return original_simulate(**kwargs)
         if not provider.authentic(q,q.get('symbol')):raise ResearchUnavailable('PAPER_PRICE_UNVERIFIED_OR_STALE')
+        # A fresh registered reference is the only valid input to a new
+        # depth simulation. Do not re-simulate adjusted receipts or let callers
+        # choose a favorable reference mark, market, or lower modeled fee.
+        with provider.lock:
+            original=deepcopy(provider.receipts.get(q['quote_id']))
+        if (not original or q.get('price')!=original['price']
+                or kwargs.get('reference_price')!=original['price']
+                or str(kwargs.get('market','')).lower()!='crypto'):
+            raise ResearchUnavailable('PAPER_FILL_REFERENCE_MISMATCH')
+        modeled_fee=original['paper_fee_pct']
+        if kwargs.get('fee_pct') is not None and kwargs['fee_pct']!=modeled_fee:
+            raise ResearchUnavailable('PAPER_FILL_FEE_MODEL_MISMATCH')
         side=kwargs['side'];vwap=float(depth_price(q,side,kwargs.get('order_value')))
         depth_quote=deepcopy(q);depth_quote['ask' if side=='BUY' else 'bid']=vwap
-        q['paper_original_price_quote']=deepcopy(provider.receipts[q['quote_id']])
+        q['paper_original_price_quote']=original
         q.update(paper_depth_vwap=vwap,paper_depth_order_value=kwargs.get('order_value'),paper_depth_side=side)
         pricing=original_simulate
         if provider.source!='Coinbase Exchange paper pricing':
             from paper_execution_accounting import _simulate_fill_explicit_fee
             pricing=_simulate_fill_explicit_fee
-        fill=pricing(**{**kwargs,'quote':depth_quote,'market_impact_pct':0.0})
+        fill=pricing(**{**kwargs,'quote':depth_quote,'market_impact_pct':0.0,'fee_pct':modeled_fee})
+        if not provider.authentic(q,q.get('symbol')):
+            raise ResearchUnavailable('PAPER_PRICE_UNVERIFIED_OR_STALE')
         with provider.lock:
             if len(provider.fill_receipts)>=128:provider.fill_receipts.pop(next(iter(provider.fill_receipts)))
             import uuid
@@ -403,9 +441,15 @@ def install_paper_pricing(worker,provider=None):
             # A smaller actual IOC allocation remains conservative at the
             # original depth price. A larger quantity was never simulated.
             try:
-                notional=float(quantity)*fill.fill_price
-                maximum=float(quote['paper_depth_order_value'])
-                if not 0<notional<=maximum+max(1e-8,maximum*1e-8):
+                quantity_dec=exact_decimal(str(quantity))
+                maximum=exact_decimal(receipt['order_value'])
+                # SELL depth is walked for units = requested mid-notional /
+                # mid-price, not proceeds at the lower executed bid. Comparing
+                # proceeds against requested notional admitted extra units.
+                # BUY depth remains bounded by requested cash at fill price.
+                basis=exact_decimal(original['mid_price']) if side=='SELL' else exact_decimal(str(fill.fill_price))
+                max_units=maximum/basis
+                if not 0<quantity_dec<=max_units+max(Decimal('1e-12'),max_units*Decimal('1e-10')):
                     raise ValueError('Unsimulated fill quantity')
             except (ValueError,TypeError,KeyError,OverflowError):
                 raise ResearchUnavailable('PAPER_FILL_RECEIPT_QUANTITY_MISMATCH')

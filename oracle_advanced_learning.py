@@ -437,6 +437,7 @@ def walk_forward_challengers(conn: Any, market:str) -> dict[str,Any]:
             "split":"70/30_time_ordered_clustered",
             "accounting_version":"exact_round_trip_v1",
             "cost_provenance":"exact_lot",
+            "canonical_graph_validation":"verified_fill_lot_entry_v1",
             "profit_factor_status":"available" if pf is not None else "no_losses",
             "train_episode_count":cut,
             "episode_count":clustered["episodes"],

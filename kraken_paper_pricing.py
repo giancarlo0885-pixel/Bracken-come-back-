@@ -217,7 +217,7 @@ class KrakenPaperPricing(PaperPricing):
                     timing.enter("current_reference")
                     current = self.reference()
                     reference = current.get('quotes', {}).get(symbol)
-                    if not current.get('connected') or not reference:
+                    if not current.get('connected') or symbol not in current.get('subscribed_symbols', []) or not reference:
                         raise ResearchUnavailable('KRAKEN_CONNECTED_SNAPSHOT_REQUIRED')
                     timing.enter("receipt")
                     quote = validate_kraken_book(symbol, reference, rules, metadata_received, self.clock())
@@ -259,7 +259,8 @@ class KrakenPaperPricing(PaperPricing):
             now = self.clock()
             # The read itself may consume the original receipt's validity.
             # A newer same-session book cannot renew a previously minted quote.
-            return (state.get('connected') is True and current.get('checksum_status') == 'VALID'
+            return (state.get('connected') is True and symbol in state.get('subscribed_symbols', [])
+                    and current.get('symbol') == symbol and current.get('checksum_status') == 'VALID'
                     and current.get('session_id') == quote.get('session_id')
                     and fresh(timestamp(current['quote_timestamp']), timestamp(current['received_at']), now)
                     and 0 <= (now-timestamp(quote['quote_timestamp'])).total_seconds() <= 5

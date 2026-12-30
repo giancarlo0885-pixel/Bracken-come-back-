@@ -154,7 +154,7 @@ def build_learning_validation_snapshot(fetch_rows: FetchRows, *, market_scope: s
         AVG(mfe_pct) AS avg_mfe_pct,AVG(mae_pct) AS avg_mae_pct
         FROM oracle_brain_episodes WHERE {_exact_cost_outcome_sql()}{scope}
         GROUP BY market,strategy,regime ORDER BY samples DESC""")
-    rows = _safe_rows(fetch_rows, f"""SELECT market,feature_snapshot,return_pct
+    rows = _safe_rows(fetch_rows, f"""SELECT market,feature_snapshot,return_pct,net_pnl
         FROM oracle_brain_episodes WHERE {_exact_cost_outcome_sql()}{scope}
         AND return_pct IS NOT NULL""")
     buckets = _calibration_buckets(rows)
@@ -200,6 +200,14 @@ def build_oracle_brain_snapshot(fetch_rows: FetchRows, *, market_scope: str | No
                SUM(CASE WHEN excursion_sample_count > 0 THEN 1 ELSE 0 END)::int AS excursion_trades
         FROM paper_regime_trade_metrics
         WHERE cost_provenance='exact_lot'
+          AND EXISTS (SELECT 1 FROM oracle_brain_episodes e
+            WHERE e.trade_id=paper_regime_trade_metrics.trade_id
+              AND e.market=paper_regime_trade_metrics.market
+              AND e.symbol=paper_regime_trade_metrics.symbol
+              AND e.provenance_status='exact'
+              AND e.outcome_snapshot->>'canonical_graph_validation'='verified_fill_lot_entry_v1'
+              AND e.net_pnl=paper_regime_trade_metrics.round_trip_net_pnl
+              AND e.fees=paper_regime_trade_metrics.round_trip_fees)
           AND round_trip_net_pnl > '-Infinity'::double precision
           AND round_trip_net_pnl < 'Infinity'::double precision
           AND round_trip_fees >= 0 AND round_trip_fees < 'Infinity'::double precision
@@ -284,6 +292,7 @@ def build_oracle_brain_snapshot(fetch_rows: FetchRows, *, market_scope: str | No
                 if item.get("provenance_status") == "exact"
                 and _json_obj(item.get("outcome_snapshot")).get("accounting_version") == "exact_round_trip_v1"
                 and _json_obj(item.get("outcome_snapshot")).get("cost_provenance") == "exact_lot"
+                and _json_obj(item.get("outcome_snapshot")).get("canonical_graph_validation") == "verified_fill_lot_entry_v1"
                 and math.isfinite(_num(item.get("net_pnl"), float("nan")))
                 and math.isfinite(_num(item.get("fees"), float("nan")))
                 and _num(item.get("fees"), -1.0) >= 0]

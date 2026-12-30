@@ -57,16 +57,43 @@ def test_model_governance_requires_multi_symbol_passing_evidence(monkeypatch):
         "expected_calibration_error": 0.05,
         "directional_accuracy": 0.60,
         "beats_all_baselines": True,
-        "heldout_cost_evidence": {"protocol": "heldout_cost_v2", "passed": True, "chronological": True, "coverage": 1.0, "eligible": 100, "trades": 30, "history_digest": "a"*64, "opportunities": 100, "cost_provenance": "stress_assumption_not_fills", "cost_assumption_pct": 2.0, "decision_anchor": 239, "decision_stride": 24, "holdout_step": 24, "horizon_bars": 3, "calibration": {"sample_count":100,"brier_score":.18,"brier_skill_score":.1,"expected_calibration_error":.05,"directional_accuracy":.60}, "benchmark_calibration": {k:{"sample_count":100,"brier_score":.25} for k in ("coin_flip","base_rate","previous_direction","momentum_5")}, "net_return_sum_pct": {"candidate": 10, "cash": 0, "buy_hold": 1, "coin_flip": 0, "base_rate": 1, "previous_direction": 1, "momentum_5": 1}},
+        "heldout_cost_evidence": {"protocol": "heldout_cost_v3", "invalid_evidence": 0, "passed": True, "chronological": True, "coverage": 1.0, "eligible": 100, "trades": 30, "history_digest": "a"*64, "opportunities": 100, "cost_provenance": "stress_assumption_not_fills", "cost_assumption_pct": 2.0, "decision_anchor": 239, "decision_stride": 24, "holdout_step": 24, "horizon_bars": 3, "calibration": {"sample_count":100,"brier_score":.18,"brier_skill_score":.1,"expected_calibration_error":.05,"directional_accuracy":.60}, "benchmark_calibration": {k:{"sample_count":100,"brier_score":.25} for k in ("coin_flip","base_rate","previous_direction","momentum_5")}, "net_return_sum_pct": {"candidate": 10, "cash": 0, "buy_hold": 1, "coin_flip": 0, "base_rate": 1, "previous_direction": 1, "momentum_5": 1}},
     }
     leakage = {"strict_ordering": True, "future_mutation_probe": {"ok": True}}
-    evidence = [
-        {"run_id": "a", "model": "m", "model_version": "v", "symbol": "AAA", "status": "PASS", "metrics": good_metrics, "leakage_checks": leakage, "created_at": now},
-        {"run_id": "b", "model": "m", "model_version": "v", "symbol": "BBB", "status": "PASS", "metrics": good_metrics, "leakage_checks": leakage, "created_at": now},
-    ]
+    from datetime import timedelta
+    import copy
+    evidence=[]
+    for symbol,digest in (("AAA","a"*64),("BBB","b"*64)):
+        metrics=copy.deepcopy(good_metrics)
+        receipt=metrics["heldout_cost_evidence"]
+        receipt.update(scope={"model":"m","model_version":"v","symbol":symbol,"asset_class":"stock","source_interval":"1d"},
+                       cost_assumption_pct=1., history_digest=digest,
+                       holdout_start=(datetime.now(timezone.utc)-timedelta(days=20)).isoformat(),
+                       holdout_end=(datetime.now(timezone.utc)-timedelta(days=2)).isoformat())
+        evidence.append({"run_id":symbol,"model":"m","model_version":"v","symbol":symbol,
+                         "status":"PASS","metrics":metrics,"leakage_checks":leakage,"created_at":now})
     assessment = assess_model_evidence("m", "v", evidence, current_status="shadow")
     assert assessment.eligible_for_approval is True
     assert assessment.recommended_status == "approved"
+    # Exact duplicate source history may not masquerade as a second symbol.
+    evidence[1]["metrics"]["heldout_cost_evidence"]["history_digest"]="a"*64
+    assert not assess_model_evidence("m","v",evidence,current_status="shadow").eligible_for_approval
+    evidence[1]["metrics"]["heldout_cost_evidence"]["history_digest"]="b"*64
+    # Newly written metadata cannot make a stale historical period current.
+    evidence[1]["metrics"]["heldout_cost_evidence"]["holdout_start"]=(datetime.now(timezone.utc)-timedelta(days=90)).isoformat()
+    evidence[1]["metrics"]["heldout_cost_evidence"]["holdout_end"]=(datetime.now(timezone.utc)-timedelta(days=60)).isoformat()
+    assert not assess_model_evidence("m","v",evidence,current_status="shadow").eligible_for_approval
+    evidence[1]["metrics"]["heldout_cost_evidence"]["holdout_start"]=(datetime.now(timezone.utc)-timedelta(days=20)).isoformat()
+    evidence[1]["metrics"]["heldout_cost_evidence"]["holdout_end"]=(datetime.now(timezone.utc)-timedelta(days=2)).isoformat()
+    evidence[1]["metrics"]["heldout_cost_evidence"]["scope"]["symbol"]="AAA"
+    assert not assess_model_evidence("m","v",evidence,current_status="shadow").eligible_for_approval
+    from walk_forward_validation import heldout_scope_matches
+    receipt=evidence[1]["metrics"]["heldout_cost_evidence"]
+    receipt["scope"].update(symbol="BTC-USD",asset_class="crypto",source_interval="5m")
+    assert not heldout_scope_matches(evidence[1]["metrics"],model="m",model_version="v",symbol="BTC-USD")
+    receipt["cost_assumption_pct"]=2.
+    assert heldout_scope_matches(evidence[1]["metrics"],model="m",model_version="v",symbol="BTC-USD")
+    assert not heldout_scope_matches(evidence[1]["metrics"],model="m",model_version="other",symbol="BTC-USD")
 
 
 def test_model_governance_does_not_promote_failed_baseline_evidence(monkeypatch):

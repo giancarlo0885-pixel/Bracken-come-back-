@@ -15,7 +15,7 @@ from database import connect, row, rows, utc_now
 from forecast_calibration import evaluate_probability_calibration
 from forecasting import forecast_price, CRYPTO_CAUSAL_MODEL, CRYPTO_CAUSAL_MODEL_VERSION
 from market_data import get_history, history_matches_symbol
-from walk_forward_validation import _baseline_probabilities, _close, _regime_from_past, temporal_leakage_probe, heldout_cost_evidence, closed_validation_history
+from walk_forward_validation import _baseline_probabilities, _close, _regime_from_past, temporal_leakage_probe, heldout_cost_evidence, closed_validation_history, bind_heldout_scope
 
 
 log = logging.getLogger("capital-model-evidence-runtime")
@@ -83,7 +83,7 @@ def _recent_evidence(model: str, model_version: str) -> dict[str, int]:
             FROM walk_forward_validation_runs
             WHERE model=%s AND COALESCE(model_version,'')=COALESCE(%s,'')
               AND created_at >= %s
-              AND metrics->'heldout_cost_evidence'->>'protocol'='heldout_cost_v2'
+              AND metrics->'heldout_cost_evidence'->>'protocol'='heldout_cost_v3'
             """,
             (model, model_version, cutoff.isoformat()),
         ) or {}
@@ -279,6 +279,8 @@ def _build_symbol_evidence(
         else False
     )
     heldout = heldout_cost_evidence(history, records, minimum_history_bars=minimum_history_bars, horizon_bars=horizon_bars, stride=stride, asset_class=asset_class, source_interval=interval)
+    heldout = bind_heldout_scope(heldout,model=model,model_version=model_version,symbol=symbol,
+                                 asset_class=asset_class,source_interval=interval)
     passed = heldout["passed"] and all(
         [
             sample_count >= min_samples,

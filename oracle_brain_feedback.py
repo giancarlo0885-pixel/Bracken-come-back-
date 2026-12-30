@@ -270,12 +270,18 @@ def summarize_outcome_memory(
 
 
 def _counterfactual_memory_for_signal(signal: Any, *, market: str, symbol: str, min_samples: int, max_rows: int = 0) -> dict[str, Any]:
-    """Learn from rejected decisions only when simulated round-trip economics are known."""
+    """Counterfactual signal-price proxy diagnostics; never verified realized net.
+
+    Even bounded signal observations lack authenticated depth/fill/fee history.
+    Do not give them positive or negative ranking authority.
+    """
     try:
         from database import rows as fetch_rows
         from paper_execution_reality import simulate_fill
         limit = max(0, int(max_rows))
-        select = """SELECT c.outcome_class,c.return_pct,c.entry_price,c.horizon_price,d.payload
+        select = """SELECT c.outcome_class,c.return_pct,c.entry_price,c.horizon_price,d.payload,
+                           c.observation_version,c.entry_observed_at,c.horizon_observed_at,c.decision_time,
+                           c.entry_source_signal_id,c.source_signal_id
                     FROM oracle_counterfactual_outcomes c
                     JOIN oracle_decision_audit d ON d.id=c.decision_id
                     WHERE c.market=%s AND c.symbol=%s
@@ -292,18 +298,33 @@ def _counterfactual_memory_for_signal(signal: Any, *, market: str, symbol: str, 
     profitable: list[dict[str, Any]] = []
     avoided: list[dict[str, Any]] = []
     unevaluable = 0
+    legacy_unverified = 0
+    from oracle_learning_validation import COUNTERFACTUAL_OBSERVATION_VERSION, _aware_time, COUNTERFACTUAL_HORIZON_MINUTES, COUNTERFACTUAL_WINDOW_TOLERANCE_MINUTES
+    from datetime import timedelta
     for record in records:
+        if record.get("observation_version")!=COUNTERFACTUAL_OBSERVATION_VERSION:
+            legacy_unverified+=1; unevaluable+=1; continue
+        decision_time,entry_time,exit_time=(_aware_time(record.get(k)) for k in ("decision_time","entry_observed_at","horizon_observed_at"))
+        tolerance=timedelta(minutes=COUNTERFACTUAL_WINDOW_TOLERANCE_MINUTES)
+        if (decision_time is None or entry_time is None or exit_time is None
+                or not record.get("entry_source_signal_id") or not record.get("source_signal_id")
+                or record["entry_source_signal_id"]==record["source_signal_id"]
+                or not decision_time-tolerance<=entry_time<=decision_time
+                or not decision_time+timedelta(minutes=COUNTERFACTUAL_HORIZON_MINUTES)<=exit_time<=decision_time+timedelta(minutes=COUNTERFACTUAL_HORIZON_MINUTES)+tolerance):
+            unevaluable+=1;continue
         outcome = str(record.get("outcome_class") or "")
-        if outcome == "avoided_loss":
-            avoided.append(record)
-            continue
-        if outcome != "missed_winner":
+        if outcome not in ("avoided_loss","missed_winner"):
             continue
         try:
             entry = float(record.get("entry_price"))
             horizon = float(record.get("horizon_price"))
             if not math.isfinite(entry) or not math.isfinite(horizon) or entry <= 0 or horizon <= 0:
                 raise ValueError("invalid counterfactual price")
+            if outcome=="avoided_loss":
+                if horizon>=entry: raise ValueError("direction mismatch")
+                avoided.append(record)
+                continue
+            if horizon<=entry: raise ValueError("direction mismatch")
             payload = record.get("payload") if isinstance(record.get("payload"), dict) else {}
             order_value = None
             for key in ("order_value", "notional", "notional_usd", "position_value", "planned_notional"):
@@ -329,17 +350,14 @@ def _counterfactual_memory_for_signal(signal: Any, *, market: str, symbol: str, 
         return {
             "status": "insufficient", "samples": len(records), "informative": informative,
             "simulated_post_cost_profitable_missed": len(profitable), "avoided_losses": len(avoided),
-            "unevaluable": unevaluable, "adjustment": 0.0,
-            "economics": "SIMULATED_POST_COST",
+            "unevaluable": unevaluable, "legacy_unverified": legacy_unverified, "adjustment": 0.0,
+            "economics": "SIMULATED_POST_COST_UNVERIFIED_PROXY", "execution_impact": "NONE",
         }
-    balance = (len(profitable) - len(avoided)) / float(informative)
-    depth = min(1.0, informative / float(max(1, required * 3)))
-    adjustment = max(-0.75, min(0.75, balance * depth * 0.75))
     return {
         "status": "ok", "samples": len(records), "informative": informative,
         "simulated_post_cost_profitable_missed": len(profitable), "avoided_losses": len(avoided),
-        "unevaluable": unevaluable, "adjustment": round(adjustment, 3),
-        "economics": "SIMULATED_POST_COST", "execution_impact": "BOUNDED_RANKING_ONLY",
+        "unevaluable": unevaluable, "legacy_unverified": legacy_unverified, "adjustment": 0.0,
+        "economics": "SIMULATED_POST_COST_UNVERIFIED_PROXY", "execution_impact": "NONE",
     }
 
 
@@ -390,6 +408,7 @@ def outcome_memory_for_signal(
                 WHERE market=%s AND provenance_status='exact'
                   AND outcome_snapshot->>'accounting_version'='exact_round_trip_v1'
                   AND outcome_snapshot->>'cost_provenance'='exact_lot'
+                  AND outcome_snapshot->>'canonical_graph_validation'='verified_fill_lot_entry_v1'
                 ORDER BY exit_time DESC
                 LIMIT %s
             """
@@ -404,6 +423,7 @@ def outcome_memory_for_signal(
                 WHERE market=%s AND provenance_status='exact'
                   AND outcome_snapshot->>'accounting_version'='exact_round_trip_v1'
                   AND outcome_snapshot->>'cost_provenance'='exact_lot'
+                  AND outcome_snapshot->>'canonical_graph_validation'='verified_fill_lot_entry_v1'
                 ORDER BY exit_time DESC
             """
             params = (normalized_market,)
@@ -464,7 +484,8 @@ def outcome_memory_for_signal(
     counterfactual_memory = _counterfactual_memory_for_signal(
         signal, market=normalized_market, symbol=target_symbol, min_samples=max(5, int(min_samples)), max_rows=max_rows
     )
-    counterfactual_adjustment = _number(counterfactual_memory.get("adjustment"))
+    # Research diagnostics never contribute to the real ranking adjustment.
+    counterfactual_adjustment = 0.0
     result["base_ranking_adjustment"] = round(base_adjustment, 3)
     result["green_core"] = green_core
     result["counterfactual_memory"] = counterfactual_memory

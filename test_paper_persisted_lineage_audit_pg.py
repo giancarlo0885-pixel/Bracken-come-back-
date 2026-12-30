@@ -43,7 +43,7 @@ def seed(conn):
         ('cash','cash','exact','exact_round_trip_v1')]:
         conn.execute("""INSERT INTO oracle_brain_episodes(episode_key,trade_id,market,symbol,strategy,
             regime,provenance_status,outcome_snapshot) VALUES (%s,%s,%s,'TEST-USD','test','range',%s,%s::jsonb)""",
-            (key,key,market,status,json.dumps({'accounting_version':accounting,'cost_provenance':'exact_lot'})))
+            (key,key,market,status,json.dumps({'accounting_version':accounting,'cost_provenance':'exact_lot','canonical_graph_validation':'verified_fill_lot_entry_v1'})))
     for key, market in [(1,'crypto'),(2,'crypto'),(3,'cash')]:
         conn.execute("""INSERT INTO oracle_decision_replays(decision_id,market,symbol,decision_time,lineage_hash)
             VALUES (%s,%s,'TEST-USD',NOW(),'synthetic-test')""", (key,market))
@@ -240,7 +240,7 @@ def test_persisted_brain_records_cannot_stand_in_for_consumption_receipts(entry_
         writer.execute('''INSERT INTO oracle_brain_episodes
             (episode_key,trade_id,market,symbol,strategy,regime,provenance_status,outcome_snapshot,created_at)
             VALUES('trade:past','past','crypto','TEST-USD','test','test','exact',
-            '{"accounting_version":"exact_round_trip_v1","cost_provenance":"exact_lot"}',%s)''',(created,))
+            '{"accounting_version":"exact_round_trip_v1","cost_provenance":"exact_lot","canonical_graph_validation":"verified_fill_lot_entry_v1"}',%s)''',(created,))
         # Even a replay that claims consumption is retrospective, not an original
         # decision-time writer/commit receipt. No ID or timestamp inference.
         keys=['trade:other'] if kind=='conflicting_replay' else ['trade:past']

@@ -30,7 +30,13 @@ def test_ledger_records_keep_more_than_250_normalized_epoch_closes(monkeypatch):
         row=lambda sql, params: {"started_at": start},
         rows=lambda sql, params=None: records,
     )
+    from contextlib import contextmanager
+    @contextmanager
+    def connect():
+        yield types.SimpleNamespace(execute=lambda sql, params=(): types.SimpleNamespace(fetchall=lambda: fake_database.rows(sql, params)))
+    fake_database.connect = connect
     monkeypatch.setitem(sys.modules, "database", fake_database)
+    monkeypatch.setattr(econ, "_verified_economics_records", lambda records, allocations: records)
 
     matched = econ._ledger_records("oracle_council_v3")
 
@@ -63,7 +69,13 @@ def test_ledger_records_filters_strategy_before_global_history_limit(monkeypatch
         row=lambda sql, params: {"started_at": start},
         rows=rows,
     )
+    from contextlib import contextmanager
+    @contextmanager
+    def connect():
+        yield types.SimpleNamespace(execute=lambda sql, params=(): types.SimpleNamespace(fetchall=lambda: fake_database.rows(sql, params)))
+    fake_database.connect = connect
     monkeypatch.setitem(sys.modules, "database", fake_database)
+    monkeypatch.setattr(econ, "_verified_economics_records", lambda records, allocations: records)
 
     matched = econ._ledger_records("oracle_council_v3")
 

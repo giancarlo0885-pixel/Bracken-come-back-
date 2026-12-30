@@ -19,22 +19,26 @@ def setup_fill(monkeypatch, *, side='BUY', notional=150):
     return provider, adjusted, fill, clock
 
 
-def record(conn, quote, fill, *, notional=150, fail=False):
+def record(conn, quote, fill, *, notional=150, fail=False, quantity_override=None):
     from paper_execution_accounting import _record_order_and_fill
-    side=quote['paper_depth_side'];quantity=notional/fill.fill_price
+    side=quote['paper_depth_side']
+    quantity=notional/(fill.reference_price if side=='SELL' else fill.fill_price)
+    if quantity_override is not None:quantity=quantity_override
+    proceeds=quantity*fill.fill_price
+    fee=proceeds*.006
     lot='finalization-lot:'+uuid.uuid4().hex; ledger='finalization-ledger:'+uuid.uuid4().hex
     at=datetime.now(timezone.utc).isoformat()
     conn.execute("INSERT INTO position_lots VALUES(%s,'crypto','BTC-USD',%s,%s,%s,%s,%s,'PAPER','PAPER')",
-        (lot,at,fill.fill_price,notional*.006,quantity,quantity))
+        (lot,at,fill.fill_price,fee,quantity,quantity))
     conn.execute("""INSERT INTO trade_ledger VALUES(%s,'crypto','BTC-USD',%s,%s,%s,NULL,%s,NULL,
         0,%s,%s,'PAPER','PAPER','s','d','f',%s)""",
-        (ledger,side,quantity,at,fill.fill_price,-notional*.006,notional*.006,quote['quote_id']))
+        (ledger,side,quantity,at,fill.fill_price,-fee,fee,quote['quote_id']))
     trade=conn.execute("""INSERT INTO trades(market,symbol,side,quantity,price,value,realized_pnl,created_at)
         VALUES('crypto','BTC-USD',%s,%s,%s,%s,0,%s) RETURNING id""",
-        (side,quantity,fill.fill_price,notional,at)).fetchone()['id']
+        (side,quantity,fill.fill_price,proceeds,at)).fetchone()['id']
     _record_order_and_fill(conn, execution_trade_id=trade, market='crypto', symbol='BTC-USD',side=side,
         quantity=quantity, price=fill.fill_price, reference_price=fill.reference_price,
-        fee_amount=notional*.006, requested_notional=notional,
+        fee_amount=fee, requested_notional=notional,
         lot_links=[(lot,ledger,quantity)], quote=quote,reason='disposable finalization fixture')
     if fail:raise RuntimeError('after receipt insert')
     return trade
@@ -60,8 +64,25 @@ def test_valid_fill_survives_only_post_fill_database_delay(fill_evidence_db, mon
     with reader() as conn:
         row=conn.execute('SELECT * FROM paper_fills WHERE canonical_trade_id=%s',(trade,)).fetchone()
         assert row['fill_price']==fill.fill_price
-        assert row['fee_amount']==pytest.approx(.9)
+        quantity=150/(fill.reference_price if side=='SELL' else fill.fill_price)
+        assert row['fee_amount']==pytest.approx(quantity*fill.fill_price*.006)
         assert row['quote_timestamp']==quote['quote_timestamp']
+
+
+def test_sell_proceeds_within_budget_cannot_hide_depth_quantity_overrun(fill_evidence_db,monkeypatch):
+    provider,quote,fill,_=setup_fill(monkeypatch,side='SELL')
+    expected=150/fill.reference_price
+    # Artificial extra quantity still has proceeds below the requested
+    # mid-notional, so the old proceeds-only guard admitted this exact case.
+    oversized=(expected+150/fill.fill_price)/2
+    assert oversized>expected and oversized*fill.fill_price<150
+    connection,reader=fill_evidence_db;schema(connection)
+    with pytest.raises(ValueError,match='PAPER_FILL_RECEIPT_QUANTITY_MISMATCH'):
+        with connection() as conn:
+            record(conn,quote,fill,quantity_override=oversized)
+    with reader() as conn:
+        for table in ('trades','position_lots','trade_ledger','paper_orders','paper_fills','paper_fill_lot_links','paper_fill_price_evidence'):
+            assert conn.execute('SELECT count(*) AS n FROM '+table).fetchone()['n']==0
 
 
 @pytest.mark.parametrize('tamper',['original','price','order','quantity','fees','missing'])

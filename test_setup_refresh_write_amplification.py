@@ -17,7 +17,7 @@ def prepare(conn):
          provenance_status,outcome_snapshot)
         VALUES('fixture','crypto','BTC-USD','fixture-strategy','range',
                NOW()-INTERVAL '2 hours',NOW()-INTERVAL '1 hour',-1,0.2,
-               'exact','{"accounting_version":"exact_round_trip_v1","cost_provenance":"exact_lot"}')""")
+               'exact','{"accounting_version":"exact_round_trip_v1","cost_provenance":"exact_lot","canonical_graph_validation":"verified_fill_lot_entry_v1"}')""")
 
 
 def cohort(conn):

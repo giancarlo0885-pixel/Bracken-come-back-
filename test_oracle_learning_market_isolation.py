@@ -95,7 +95,7 @@ def test_postgres_stock_outcomes_do_not_change_crypto_exit_or_concentration():
             market TEXT,provenance_status TEXT,symbol TEXT,net_pnl DOUBLE PRECISION,
             mfe_pct DOUBLE PRECISION,mae_pct DOUBLE PRECISION,
             fees DOUBLE PRECISION DEFAULT 0,
-            outcome_snapshot JSONB DEFAULT '{"accounting_version":"exact_round_trip_v1","cost_provenance":"exact_lot"}'::jsonb,
+            outcome_snapshot JSONB DEFAULT '{"accounting_version":"exact_round_trip_v1","cost_provenance":"exact_lot","canonical_graph_validation":"verified_fill_lot_entry_v1"}'::jsonb,
             entry_time TIMESTAMPTZ DEFAULT NOW()-INTERVAL '1 hour',
             exit_time TIMESTAMPTZ DEFAULT NOW()-INTERVAL '30 minutes'
             ) ON COMMIT DROP""")
@@ -119,7 +119,7 @@ def test_postgres_legacy_or_incomplete_cost_outcomes_cannot_support_profitabilit
     from database import connect
     import json
 
-    exact = {"accounting_version": "exact_round_trip_v1", "cost_provenance": "exact_lot"}
+    exact = {"accounting_version": "exact_round_trip_v1", "cost_provenance": "exact_lot", "canonical_graph_validation": "verified_fill_lot_entry_v1"}
     with connect() as conn:
         conn.execute("""CREATE TEMP TABLE oracle_brain_episodes (
             market TEXT,provenance_status TEXT,symbol TEXT,net_pnl DOUBLE PRECISION,
@@ -160,14 +160,20 @@ def test_postgres_brain_regime_display_uses_round_trip_costs():
 
     with connect() as conn:
         conn.execute("""CREATE TEMP TABLE paper_regime_trade_metrics (
-            market TEXT,strategy TEXT,regime TEXT,net_pnl DOUBLE PRECISION,fees DOUBLE PRECISION,
+            trade_id TEXT,symbol TEXT,market TEXT,strategy TEXT,regime TEXT,net_pnl DOUBLE PRECISION,fees DOUBLE PRECISION,
             round_trip_net_pnl DOUBLE PRECISION,round_trip_fees DOUBLE PRECISION,cost_provenance TEXT,
             mfe_pct DOUBLE PRECISION,mae_pct DOUBLE PRECISION,excursion_sample_count INTEGER,
             entry_time TIMESTAMPTZ,exit_time TIMESTAMPTZ) ON COMMIT DROP""")
         conn.execute("""INSERT INTO paper_regime_trade_metrics VALUES
-            ('crypto','test','range',0.3,0.3,-0.15,0.45,'exact_lot',NULL,NULL,0,NOW()-INTERVAL '1 hour',NOW()-INTERVAL '30 minutes'),
-            ('crypto','test','range',900,0,NULL,NULL,'legacy_unknown',NULL,NULL,0,NOW()-INTERVAL '1 hour',NOW()-INTERVAL '30 minutes'),
-            ('crypto','test','range',1000,0,1000,0,'exact_lot',NULL,NULL,0,NOW(),NOW()+INTERVAL '1 hour')""")
+            ('verified','BTC-USD','crypto','test','range',0.3,0.3,-0.15,0.45,'exact_lot',NULL,NULL,0,NOW()-INTERVAL '1 hour',NOW()-INTERVAL '30 minutes'),
+            ('legacy','BTC-USD','crypto','test','range',900,0,NULL,NULL,'legacy_unknown',NULL,NULL,0,NOW()-INTERVAL '1 hour',NOW()-INTERVAL '30 minutes'),
+            ('future','BTC-USD','crypto','test','range',1000,0,1000,0,'exact_lot',NULL,NULL,0,NOW(),NOW()+INTERVAL '1 hour'),
+            ('unmarked','BTC-USD','crypto','test','range',900,0,900,0,'exact_lot',NULL,NULL,0,NOW()-INTERVAL '1 hour',NOW()-INTERVAL '30 minutes')""")
+        conn.execute("""CREATE TEMP TABLE oracle_brain_episodes (
+            trade_id TEXT,market TEXT,symbol TEXT,provenance_status TEXT,outcome_snapshot JSONB,net_pnl DOUBLE PRECISION,fees DOUBLE PRECISION) ON COMMIT DROP""")
+        conn.execute("""INSERT INTO oracle_brain_episodes VALUES
+            ('verified','crypto','BTC-USD','exact','{"accounting_version":"exact_round_trip_v1","cost_provenance":"exact_lot","canonical_graph_validation":"verified_fill_lot_entry_v1"}',-0.15,0.45),
+            ('unmarked','crypto','BTC-USD','exact','{"accounting_version":"exact_round_trip_v1","cost_provenance":"exact_lot"}',900,0)""")
 
         def fetch(query, params=()):
             return list(conn.execute(query, params).fetchall()) if "FROM paper_regime_trade_metrics" in query else []
@@ -176,4 +182,4 @@ def test_postgres_brain_regime_display_uses_round_trip_costs():
         assert cohort["samples"] == 1
         assert cohort["net_pnl"] == cohort["expectancy"] == -0.15
         assert cohort["fees"] == 0.45
-        assert conn.execute("SELECT COUNT(*) AS total FROM paper_regime_trade_metrics").fetchone()["total"] == 3
+        assert conn.execute("SELECT COUNT(*) AS total FROM paper_regime_trade_metrics").fetchone()["total"] == 4

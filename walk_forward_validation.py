@@ -112,7 +112,7 @@ def _benchmark_payload(records: list[dict[str, Any]], field: str) -> dict[str, A
     return _metric_payload(converted)
 
 
-VALIDATION_PROTOCOL = "heldout_cost_v2"
+VALIDATION_PROTOCOL = "heldout_cost_v3"
 
 
 def closed_validation_history(history, interval):
@@ -135,7 +135,17 @@ def heldout_cost_evidence(history, records, *, minimum_history_bars, horizon_bar
     start += (anchor - start) % stride
     step = ((horizon_bars + stride) // stride) * stride
     positions = list(range(start, len(history) - horizon_bars, step))
-    by_pos = {item["decision_position"]: item for item in records}
+    by_pos = {}
+    duplicate_positions = set()
+    for item in records:
+        if not isinstance(item, dict) or type(item.get("decision_position")) is not int:
+            continue
+        pos = item["decision_position"]
+        if pos in by_pos:
+            duplicate_positions.add(pos)
+        by_pos[pos] = item
+    invalid_evidence = 0
+    trade_count = 0
     costs = 2.0 if asset_class == "crypto" else 1.0
     # Stress assumptions, not historical fee/fill provenance. No cost value
     # can authorize trades; this is a minimum research screen only.
@@ -157,28 +167,56 @@ def heldout_cost_evidence(history, records, *, minimum_history_bars, horizon_bar
             continue
         probability = _finite((item or {}).get("probability_up"), float("nan"))
         predicted = _finite((item or {}).get("predicted_move_pct"), float("nan"))
-        valid = item is not None and not isinstance(item.get("probability_up"), bool) and 0 <= probability <= 1 and math.isfinite(predicted)
+        decision_price = _finite(history["Close"].iloc[pos])
+        baseline = _baseline_probabilities(_close(history).iloc[:pos+1])
+        actual_return = (exit_price / decision_price - 1) * 100 if decision_price > 0 else float("nan")
+        def same_timestamp(value, expected):
+            try:
+                stamp = pd.Timestamp(value)
+                return stamp.tzinfo is not None and stamp == expected
+            except (ValueError, TypeError, OverflowError):
+                return False
+        def same_number(value, expected):
+            return (type(value) in (int,float) and math.isfinite(_finite(value,float("nan")))
+                    and math.isclose(float(value),expected,rel_tol=1e-10,abs_tol=1e-10))
+        # Calibration and baseline targets must be identical to the causal
+        # data actually scored, not arbitrary metadata on supplied records.
+        valid = (item is not None and pos not in duplicate_positions
+                 and type(item.get("probability_up")) in (int,float)
+                 and type(item.get("predicted_move_pct")) in (int,float)
+                 and 0 <= probability <= 1 and math.isfinite(predicted)
+                 and type(item.get("outcome_position")) is int
+                 and item["outcome_position"] == pos+horizon_bars
+                 and same_timestamp(item.get("decision_timestamp"),index[pos])
+                 and same_timestamp(item.get("outcome_timestamp"),index[pos+horizon_bars])
+                 and math.isfinite(actual_return)
+                 and same_number(item.get("realized_move_pct"),actual_return)
+                 and all(same_number(item.get(f"baseline_{name}"), value) for name,value in baseline.items()))
+        if item is not None and not valid:
+            invalid_evidence += 1
         move = (exit_price / price - 1) * 100
-        candidate = move - costs if valid and probability > .5 and predicted > costs else 0.0
+        traded = valid and probability > .5 and predicted > costs
+        trade_count += int(traded)
+        candidate = move - costs if traded else 0.0
         returns["candidate"].append(candidate)
         returns["cash"].append(0.0)
         returns["buy_hold"].append(move-costs)
-        baseline = _baseline_probabilities(_close(history).iloc[:pos+1])
         for name in baselines:
             returns[name].append(move-costs if baseline[name] > .5 else 0.0)
         if valid:
-            eligible.append(item)
+            eligible.append({**item,"realized_move_pct":actual_return,
+                             **{f"baseline_{name}":value for name,value in baseline.items()}})
     # Abstention means remain cash, never selectively omit benchmark return.
     # Require complete price coverage; all baseline economics include abstentions.
     coverage = len(eligible) / len(positions) if positions else 0.0
     calibration = _metric_payload(eligible)
     benchmark_calibration = {name: _benchmark_payload(eligible, f"baseline_{name}") for name in baselines}
     sums = {name: math.fsum(values) for name, values in returns.items()}
-    trades = sum(value != 0 for value in returns["candidate"])
+    trades = trade_count
     min_samples = max(30, int(os.getenv("CAPITAL_MIN_WALK_FORWARD_SAMPLES", "100")))
     brier = calibration.get("brier_score")
     baseline_scores = [m.get("brier_score") for m in benchmark_calibration.values()]
-    passed = bool(chronological and len(returns["candidate"]) == len(positions) and coverage >= .8 and len(eligible) >= min_samples and trades >= 30
+    passed = bool(chronological and invalid_evidence == 0 and len(returns["candidate"]) == len(positions) and coverage >= .8 and len(eligible) >= min_samples and trades >= 30
                   and sums["candidate"] > max(sums[name] for name in sums if name != "candidate")
                   and brier is not None and all(v is not None and brier < v for v in baseline_scores)
                   and _finite(calibration.get("expected_calibration_error"), 1.0) <= float(os.getenv("CAPITAL_MAX_ECE", ".12"))
@@ -187,6 +225,7 @@ def heldout_cost_evidence(history, records, *, minimum_history_bars, horizon_bar
     identity = hashlib.sha256(pd.util.hash_pandas_object(history[["Open","Close"]], index=True).values.tobytes()).hexdigest() if "Open" in history.columns else ""
     return {"protocol": VALIDATION_PROTOCOL, "passed": passed, "coverage": coverage,
             "eligible": len(eligible), "opportunities": len(positions), "trades": trades,
+            "invalid_evidence":invalid_evidence,
             "cost_assumption_pct": costs, "cost_provenance": "stress_assumption_not_fills",
             "net_return_sum_pct": sums, "calibration": calibration,
             "benchmark_calibration": benchmark_calibration,
@@ -219,6 +258,8 @@ def valid_heldout_evidence(metrics):
         return False
     eligible, opportunities, trades = (evidence.get(k) for k in ("eligible","opportunities","trades"))
     coverage, cost = (evidence.get(k) for k in ("coverage","cost_assumption_pct"))
+    if not integer(evidence.get("invalid_evidence")) or evidence["invalid_evidence"]!=0:
+        return False
     if not all(integer(v) for v in (eligible,opportunities,trades)) or not all(finite(v) for v in (coverage,cost)):
         return False
     anchor,stride,step,horizon=(evidence.get(k) for k in ("decision_anchor","decision_stride","holdout_step","horizon_bars"))
@@ -246,6 +287,51 @@ def valid_heldout_evidence(metrics):
             and cost>=1 and eligible>=max(30,int(os.getenv("CAPITAL_MIN_WALK_FORWARD_SAMPLES","100")))
             and 30<=trades<=eligible<=opportunities and abs(coverage-eligible/opportunities)<1e-9
             and isinstance(digest,str) and len(digest)==64 and all(c in "0123456789abcdef" for c in digest))
+
+def bind_heldout_scope(evidence, *, model, model_version, symbol, asset_class, source_interval):
+    """Bind the evidence to the exact producer scope; no execution authority."""
+    return {**evidence,"scope":{"model":model,"model_version":model_version,
+                               "symbol":str(symbol).upper(),"asset_class":asset_class,
+                               "source_interval":source_interval}}
+
+def heldout_scope_matches(metrics, *, model, model_version, symbol, now=None,
+                          max_age_days=30, created_at=None):
+    """Fresh outcomes, correct scope and correct asset-specific cost only."""
+    if not valid_heldout_evidence(metrics):
+        return False
+    evidence=metrics["heldout_cost_evidence"]; scope=evidence.get("scope")
+    symbol=str(symbol or "").strip().upper()
+    if not isinstance(scope,dict) or not symbol:
+        return False
+    asset="crypto" if symbol.endswith("-USD") else "stock"
+    if (scope.get("model")!=model or scope.get("model_version")!=model_version
+            or scope.get("symbol")!=symbol or scope.get("asset_class")!=asset
+            or evidence["cost_assumption_pct"]!=(2.0 if asset=="crypto" else 1.0)):
+        return False
+    try:
+        start=pd.Timestamp(evidence["holdout_start"])
+        end=pd.Timestamp(evidence["holdout_end"])
+        current=pd.Timestamp(now if now is not None else pd.Timestamp.now(tz="UTC"))
+        created=pd.Timestamp(created_at) if created_at is not None else current
+        interval=scope.get("source_interval")
+        if not isinstance(interval,str) or not interval:
+            return False
+        closed=end+pd.Timedelta(minutes=interval_minutes(interval))
+        return (start.tzinfo is not None and end.tzinfo is not None
+                and current.tzinfo is not None and created.tzinfo is not None
+                and start<end and closed<=created<=current
+                and end>=current-pd.Timedelta(days=max_age_days))
+    except (KeyError,TypeError,ValueError,OverflowError):
+        return False
+
+
+def unique_scope_symbols(passing):
+    """A copied exact source history cannot count as independent symbols."""
+    by_digest={}
+    for symbol, metrics in passing.items():
+        digest=metrics["heldout_cost_evidence"]["history_digest"]
+        by_digest.setdefault(digest,[]).append(symbol)
+    return {symbols[0] for symbols in by_digest.values() if len(symbols)==1}
 
 def temporal_leakage_probe(
     history: pd.DataFrame,
@@ -425,6 +511,8 @@ def evaluate_forecast_walk_forward(
         if name != "unknown"
     ) if regime_metrics else False
     heldout = heldout_cost_evidence(history, records, minimum_history_bars=minimum_history_bars, horizon_bars=horizon_bars, stride=stride, asset_class=asset, source_interval=source_interval)
+    heldout = bind_heldout_scope(heldout,model=model,model_version=model_version,symbol=symbol,
+                                 asset_class=asset,source_interval=source_interval)
     passed = heldout["passed"] and all(
         [
             sample_count >= min_samples,

@@ -246,6 +246,7 @@ def _receipt(trade_id: str, market: str, rows: dict[str, list[dict]], available:
             or outcome["provenance_status"] != "exact"
             or snapshot.get("accounting_version") != "exact_round_trip_v1"
             or snapshot.get("cost_provenance") != "exact_lot"
+            or snapshot.get("canonical_graph_validation") != "verified_fill_lot_entry_v1"
             or outcome["execution_impact"] != "NONE"):
         result["brain_status"] = "UNQUALIFIED"
         return result

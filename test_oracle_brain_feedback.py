@@ -84,8 +84,11 @@ def test_runtime_ranking_excludes_legacy_winners_and_inexact_costs_in_both_query
         (_rows(30, return_pct=2.0, net_pnl=5.0), {
             "accounting_version": "exact_round_trip_v1", "cost_provenance": "legacy_fallback",
         }),
+        (_rows(30, return_pct=2.0, net_pnl=5.0), {
+            "accounting_version":"exact_round_trip_v1", "cost_provenance":"exact_lot",
+        }),
         (_rows(30, return_pct=-0.15, net_pnl=-0.15), {
-            "accounting_version": "exact_round_trip_v1", "cost_provenance": "exact_lot",
+            "accounting_version": "exact_round_trip_v1", "cost_provenance": "exact_lot", "canonical_graph_validation": "verified_fill_lot_entry_v1",
         }),
     ]
     def insert_outcomes(records, accounting):
@@ -96,7 +99,7 @@ def test_runtime_ranking_excludes_legacy_winners_and_inexact_costs_in_both_query
             for row in records
         ])
 
-    for records, accounting in sources[:2]:
+    for records, accounting in sources[:3]:
         insert_outcomes(records, accounting)
 
     def fetch_rows(sql, params=()):
@@ -118,7 +121,7 @@ def test_runtime_ranking_excludes_legacy_winners_and_inexact_costs_in_both_query
             assert insufficient["mature"] is False
             assert insufficient["ranking_adjustment"] == 0.0
             assert insufficient["execution_impact"] == "NONE"
-        insert_outcomes(*sources[2])
+        insert_outcomes(*sources[3])
         for limit in (0, 500):
             result = outcome_memory_for_signal(
                 {"symbol": "AAVE-USD", "regime": "risk_on", "strategy": "Oracle Council V3"},
@@ -132,6 +135,6 @@ def test_runtime_ranking_excludes_legacy_winners_and_inexact_costs_in_both_query
             assert result["base_ranking_adjustment"] < 0
             assert result["ranking_adjustment"] < 0
         # Exclusion is a read-time eligibility boundary, not deletion of memory.
-        assert conn.execute("SELECT COUNT(*) FROM oracle_brain_episodes").fetchone()[0] == 90
+        assert conn.execute("SELECT COUNT(*) FROM oracle_brain_episodes").fetchone()[0] == 120
     finally:
         conn.close()

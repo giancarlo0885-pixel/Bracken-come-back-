@@ -35,7 +35,7 @@ def test_valid_kraken_quote_with_missing_gross_edge_blocks_before_cohort_query(m
 def test_non_kraken_missing_edge_exploration_is_unchanged(monkeypatch):
     signal = {"symbol": "BTC-USD", "estimated_cost_pct": 0.20}
     enriched = _with_entry_economics_provenance(signal, {"provider": "Yahoo Finance"})
-    lookup = Mock(return_value=SimpleNamespace(sample_count=0, expectancy=0.0, profit_factor=0.0))
+    lookup = Mock(return_value=SimpleNamespace(sample_count=0, expectancy=0.0, profit_factor=0.0, unverified_history=False))
     monkeypatch.setattr(economics, "strategy_economics", lookup)
 
     allowed, reason, edge, cost = economics.fee_edge_allows_entry(enriched)
@@ -51,7 +51,7 @@ def test_kraken_with_valid_gross_edge_keeps_existing_cost_threshold(monkeypatch)
     signal = {"symbol": "BTC-USD", "expected_edge_pct": 0.10, "estimated_cost_pct": 0.20}
     enriched = _with_entry_economics_provenance(signal, quote)
     monkeypatch.setattr(economics, "strategy_economics",
-                        Mock(return_value=SimpleNamespace(sample_count=0, expectancy=0.0, profit_factor=0.0)))
+                        Mock(return_value=SimpleNamespace(sample_count=0, expectancy=0.0, profit_factor=0.0, unverified_history=False)))
     allowed, reason, edge, cost = economics.fee_edge_allows_entry(enriched)
     assert not allowed and reason.startswith("edge_below_round_trip_cost:")
     assert edge == 0.10 and cost > 1.2

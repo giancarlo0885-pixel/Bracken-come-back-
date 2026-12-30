@@ -16,7 +16,7 @@ def test_json_helper_accepts_dict_and_json_string():
 
 def test_malformed_regime_metrics_can_never_expand_size(monkeypatch):
     import database
-    monkeypatch.setattr(gate,"valid_heldout_evidence",lambda metrics:True)
+    monkeypatch.setattr(gate,"heldout_scope_matches",lambda metrics,**kwargs:True)
     monkeypatch.setattr(database,"rows",lambda *args:[dict(status="PASS",metrics={},regime_metrics={
         "bad_count":dict(sample_count="invalid",brier_skill_score=.1,expected_calibration_error=.01),
         "inf":dict(sample_count=100,brier_skill_score=float("inf"),expected_calibration_error=.01),

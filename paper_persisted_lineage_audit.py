@@ -35,7 +35,8 @@ def summarize_persisted_lineage(conn: Any, *, market: str = "crypto") -> dict:
         """SELECT COUNT(*)::bigint AS total FROM oracle_brain_episodes
            WHERE market=%s AND provenance_status='exact'
              AND outcome_snapshot->>'accounting_version'='exact_round_trip_v1'
-             AND outcome_snapshot->>'cost_provenance'='exact_lot'""", (market,)
+             AND outcome_snapshot->>'cost_provenance'='exact_lot'
+             AND outcome_snapshot->>'canonical_graph_validation'='verified_fill_lot_entry_v1'""", (market,)
     ).fetchone()
     return {
         "market": market,

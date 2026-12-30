@@ -19,7 +19,7 @@ CHECKED = EXIT + timedelta(minutes=1)
 def _exact_rows(trade_id=TRADE_ID):
     identity = {"trade_id": trade_id, "market": "crypto", "symbol": "BTC-USD", "entry_time": ENTRY.isoformat(), "exit_time": EXIT.isoformat()}
     # A genuine loss is just as eligible for durable learning as a winner.
-    snapshot = {"accounting_version": "exact_round_trip_v1", "cost_provenance": "exact_lot", "entry_signal_id": "unit-entry-signal", "net_pnl": -0.81, "fees": 0.23, "outcome": "negative"}
+    snapshot = {"accounting_version": "exact_round_trip_v1", "cost_provenance": "exact_lot", "canonical_graph_validation": "verified_fill_lot_entry_v1", "entry_signal_id": "unit-entry-signal", "net_pnl": -0.81, "fees": 0.23, "outcome": "negative"}
     return {
         "ledger": [{**identity, "side": "SELL", "broker_mode": "PAPER", "account_environment": "PAPER", "entry_signal_id": "unit-entry-signal", "feature_snapshot": {"momentum_5d": 0.12}}],
         "metrics": [{**identity, "round_trip_net_pnl": -0.81, "round_trip_fees": 0.23, "cost_provenance": "exact_lot"}],

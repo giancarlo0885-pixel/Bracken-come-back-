@@ -335,19 +335,19 @@ try:
     validation_snapshot = build_learning_validation_snapshot(_brain_rows, market_scope=market_scope)
     lv = _brain_rows("""SELECT
       (SELECT COUNT(*)::int FROM oracle_counterfactual_outcomes) counterfactuals,
-      (SELECT COUNT(*)::int FROM oracle_counterfactual_outcomes WHERE outcome_class='avoided_loss') avoided_losses,
-      (SELECT COUNT(*)::int FROM oracle_counterfactual_outcomes WHERE outcome_class='missed_winner') counterfactual_missed_opportunities,
+      (SELECT COUNT(*)::int FROM oracle_counterfactual_outcomes WHERE outcome_class='avoided_loss' AND observation_version='bounded_signal_price_proxy_v1') avoided_losses,
+      (SELECT COUNT(*)::int FROM oracle_counterfactual_outcomes WHERE outcome_class='missed_winner' AND observation_version='bounded_signal_price_proxy_v1') counterfactual_missed_opportunities,
       (SELECT COUNT(*)::int FROM oracle_decision_replays) decision_replays,
       (SELECT COUNT(*)::int FROM oracle_challenger_validation WHERE state='shadow'
         AND evidence->>'accounting_version'='exact_round_trip_v1'
-        AND evidence->>'cost_provenance'='exact_lot') shadow_challengers
+        AND evidence->>'cost_provenance'='exact_lot' AND evidence->>'canonical_graph_validation'='verified_fill_lot_entry_v1') shadow_challengers
     """)
     if lv:
         lv[0] = {**lv[0], **validation_snapshot}
     failure_rows=_brain_rows("""SELECT failure_class,COUNT(*)::int samples FROM oracle_failure_taxonomy GROUP BY failure_class ORDER BY samples DESC""")
     challenger_rows=_brain_rows(f"""SELECT candidate_key,market,samples,expectancy,profit_factor,max_drawdown,state,updated_at FROM oracle_challenger_validation
         WHERE evidence->>'accounting_version'='exact_round_trip_v1'
-          AND evidence->>'cost_provenance'='exact_lot'{scope_and}
+          AND evidence->>'cost_provenance'='exact_lot' AND evidence->>'canonical_graph_validation'='verified_fill_lot_entry_v1'{scope_and}
         ORDER BY state DESC,samples DESC LIMIT 30""")
     setup_rows=validation_snapshot["setups"][:30]
 except Exception:
@@ -359,15 +359,15 @@ if lv:
     st.caption("Research activity totals are retained separately. Setup, calibration and qualification metrics require complete round-trip cost evidence; legacy rollups remain observational and unavailable for profitability claims.")
     c1,c2,c3,c4=st.columns(4)
     c1.metric("Decision replays",int(v.get("decision_replays") or 0))
-    c2.metric("Counterfactual avoided losses",int(v.get("avoided_losses") or 0))
-    c3.metric("Counterfactual missed opportunities",int(v.get("counterfactual_missed_opportunities") or 0))
+    c2.metric("Bounded gross price-down observations",int(v.get("avoided_losses") or 0))
+    c3.metric("Bounded gross price-up observations",int(v.get("counterfactual_missed_opportunities") or 0))
     c4.metric("Shadow challengers",int(v.get("shadow_challengers") or 0))
     c5,c6,c7,c8=st.columns(4)
     c5.metric("Counterfactuals",int(v.get("counterfactuals") or 0))
     c6.metric("Setup cohorts",int(v.get("setup_cohorts") or 0))
     c7.metric("Negative cohorts",int(v.get("negative_cohorts") or 0))
     err=v.get("calibration_error"); c8.metric("Calibration error","n/a" if err is None else f"{float(err):.3f}")
-    st.caption("Counterfactual metrics are rejected/abstained decisions evaluated against later persisted prices. They are simulated research evidence, not executed trades or verified post-cost profit. Execution authority: NONE.")
+    st.caption("The total retains legacy rows; directional counts require bounded signal-time observations. They are simulated research evidence, not executed trades or verified post-cost profit, and never contribute ranking authority. Execution authority: NONE.")
     with st.expander("Setup-specific learning"):
         st.dataframe(pd.DataFrame(setup_rows),width="stretch",hide_index=True)
     with st.expander("Failure taxonomy"):

@@ -5,7 +5,7 @@ from datetime import datetime, timezone, timedelta
 import json
 import os
 import math
-from walk_forward_validation import valid_heldout_evidence
+from walk_forward_validation import heldout_scope_matches, unique_scope_symbols
 from typing import Any, Iterable
 
 from database import rows
@@ -104,13 +104,16 @@ def assess_model_evidence(
                            and min_accuracy <= float(accuracy) <= 1 and metrics.get("beats_all_baselines") is True)
         except (ValueError, TypeError):
             metric_pass = False
-        if status_pass and leak_pass and metric_pass and valid_heldout_evidence(metrics):
+        if status_pass and leak_pass and metric_pass and heldout_scope_matches(metrics,model=model,model_version=model_version,
+                                                                 symbol=item.get("symbol"),now=now,max_age_days=max_age_days,
+                                                                 created_at=item.get("created_at")):
             passing.append(item)
         else:
             failed_reasons.append(str(item.get("run_id") or item.get("symbol") or "run") + " failed governance evidence")
 
     # Repeated runs of the same historical window do not multiply evidence.
-    passing = list({(item.get("symbol"), _json(item.get("metrics"))["heldout_cost_evidence"]["history_digest"]): item for item in passing}.values())
+    unique_symbols=unique_scope_symbols({str(i.get("symbol") or "").upper():_json(i.get("metrics")) for i in passing})
+    passing=[item for item in passing if str(item.get("symbol") or "").upper() in unique_symbols]
     distinct_symbols = len({str(item.get("symbol") or "").upper() for item in passing if item.get("symbol")})
     eligible = len(passing) >= min_pass_runs and distinct_symbols >= min_symbols
     current = str(current_status or model_status(model, model_version).value).lower()

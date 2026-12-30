@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 import logging
 import math
@@ -33,6 +33,7 @@ class StrategyEconomics:
     model_validated: bool
     model_tier: str = "RESEARCH"
     epoch_name: str = _EPOCH_NAME
+    unverified_history: bool = False
 
 
 def _truthy(name: str, default: str = "false") -> bool:
@@ -207,110 +208,81 @@ def _strategy_sql_filter(column: str, target: str) -> tuple[str, tuple[str, ...]
     return f"LEFT(BTRIM(COALESCE({column},'')),160) = %s", (target,)
 
 
+def _verified_economics_records(records: list[dict[str, Any]], allocations: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Use exact linked BUY + SELL fees, never the exit-only ledger net."""
+    from paper_fill_provenance import attach_exact_fill_lot_evidence, number
+    result = []
+    for record in attach_exact_fill_lot_evidence(records, allocations):
+        if record.get("_fill_accounting_provenance") != "exact_fill_lot_v1" or record.get("side") != "SELL":
+            continue
+        qty = number(record.get("quantity"))
+        opened = number(record.get("_canonical_entry_quantity"))
+        entry_fee = number(record.get("_canonical_entry_fill_fee"))
+        exit_fee = number(record.get("_canonical_fill_fee"))
+        entry_price = number(record.get("entry_price"))
+        gross = number(record.get("gross_pnl"))
+        if any(v is None for v in (qty, opened, entry_fee, exit_fee, entry_price, gross)) or min(qty, opened, entry_price) <= 0:
+            continue
+        entry_cost = entry_fee * qty / opened
+        fee = entry_cost + exit_fee
+        net = gross - fee
+        basis = qty * entry_price + entry_cost
+        values = [float(v) for v in (net, fee, net / basis * 100)]
+        if basis <= 0 or not all(math.isfinite(v) for v in values):
+            continue
+        result.append({**record, "net_pnl": values[0], "fees": values[1], "return_pct": values[2],
+                       "cost_provenance": "exact_lot"})
+    return result
+
+
+class _EconomicsHistory(list):
+    def __init__(self, records=(), *, unverified=False):
+        super().__init__(records)
+        self.unverified = unverified
+
+
 def _ledger_records(strategy: str, symbol: str = "") -> list[dict[str, Any]]:
-    """Read canonical lot-attributed closes using stable strategy identity."""
+    """Read verified lot-attributed closes using stable strategy identity."""
     target = normalize_strategy_identity(strategy)
     symbol_key = str(symbol or "").upper().strip()
     symbol_clause = " AND UPPER(COALESCE(symbol,'')) = %s" if symbol_key else ""
     symbol_params: tuple[str, ...] = (symbol_key,) if symbol_key else ()
     try:
-        from database import rows
+        from database import connect
+        from paper_fill_provenance import load_fill_lot_allocations
 
         start = _epoch_start()
         predicate, strategy_params = _strategy_sql_filter("strategy", target)
-        if start is not None:
-            records = rows(
+        epoch = "AND NULLIF(exit_time,'')::timestamptz >= %s" if start is not None else ""
+        params = ((start,) if start is not None else ()) + tuple(strategy_params) + symbol_params
+        with connect() as conn:
+            conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            records = conn.execute(
                 f"""
-                SELECT strategy, symbol, net_pnl, gross_pnl, fees, return_pct,
-                       NULLIF(entry_time,'')::timestamptz AS entry_time,
-                       NULLIF(exit_time,'')::timestamptz AS exit_time,
-                       model, model_version
+                SELECT *, NULLIF(entry_time,'')::timestamptz AS entry_time,
+                       NULLIF(exit_time,'')::timestamptz AS exit_time
                 FROM trade_ledger
                 WHERE market='crypto' AND side='SELL'
-                  AND NULLIF(exit_time,'')::timestamptz >= %s
-                  AND {predicate}{symbol_clause}
+                  AND broker_mode='PAPER' AND account_environment='PAPER'
+                  {epoch} AND {predicate}{symbol_clause}
                 ORDER BY NULLIF(exit_time,'')::timestamptz DESC
                 LIMIT 1000
-                """,
-                (start, *strategy_params, *symbol_params),
-            )
-        else:
-            records = rows(
-                f"""
-                SELECT strategy, symbol, net_pnl, gross_pnl, fees, return_pct,
-                       NULLIF(entry_time,'')::timestamptz AS entry_time,
-                       NULLIF(exit_time,'')::timestamptz AS exit_time,
-                       model, model_version
-                FROM trade_ledger
-                WHERE market='crypto' AND side='SELL'
-                  AND {predicate}{symbol_clause}
-                ORDER BY NULLIF(exit_time,'')::timestamptz DESC
-                LIMIT 1000
-                """,
-                (*strategy_params, *symbol_params),
-            )
-        matched = [
-            dict(item)
-            for item in (records or [])
-            if normalize_strategy_identity(item.get("strategy")) == target
-        ]
-        if matched:
-            return matched
+                """, params,
+            ).fetchall()
+            matched = [dict(item) for item in records
+                       if normalize_strategy_identity(item.get("strategy")) == target]
+            ids = [item["trade_id"] for item in matched if item.get("trade_id")]
+            allocations = load_fill_lot_allocations(conn, trade_ids=ids, market="crypto") if ids else []
+            verified = _verified_economics_records(matched, allocations)
+            return _EconomicsHistory(verified, unverified=len(verified) != len(matched))
     except Exception as exc:
         log.warning(
-            "PAPER STRATEGY ATTRIBUTION | source=trade_ledger | status=UNAVAILABLE | reason=%s",
+            "PAPER STRATEGY ATTRIBUTION | source=verified_fill_lot | status=UNAVAILABLE | reason=%s",
             exc.__class__.__name__,
         )
-
-    try:
-        from database import rows
-
-        start = _epoch_start()
-        predicate, strategy_params = _strategy_sql_filter("reason", target)
-        if start is not None:
-            records = rows(
-                f"""
-                SELECT reason AS strategy, symbol, realized_pnl AS net_pnl,
-                       COALESCE(gross_realized_pnl, realized_pnl) AS gross_pnl,
-                       COALESCE(fees,0) AS fees, NULL AS return_pct,
-                       NULL AS entry_time,
-                       NULLIF(created_at,'')::timestamptz AS exit_time,
-                       NULL AS model, NULL AS model_version
-                FROM trades
-                WHERE market='crypto' AND side='SELL'
-                  AND NULLIF(created_at,'')::timestamptz >= %s
-                  AND {predicate}{symbol_clause}
-                ORDER BY NULLIF(created_at,'')::timestamptz DESC LIMIT 1000
-                """,
-                (start, *strategy_params, *symbol_params),
-            )
-        else:
-            records = rows(
-                f"""
-                SELECT reason AS strategy, symbol, realized_pnl AS net_pnl,
-                       COALESCE(gross_realized_pnl, realized_pnl) AS gross_pnl,
-                       COALESCE(fees,0) AS fees, NULL AS return_pct,
-                       NULL AS entry_time,
-                       NULLIF(created_at,'')::timestamptz AS exit_time,
-                       NULL AS model, NULL AS model_version
-                FROM trades
-                WHERE market='crypto' AND side='SELL'
-                  AND {predicate}{symbol_clause}
-                ORDER BY NULLIF(created_at,'')::timestamptz DESC LIMIT 1000
-                """,
-                (*strategy_params, *symbol_params),
-            )
-        return [
-            dict(item)
-            for item in (records or [])
-            if normalize_strategy_identity(item.get("strategy")) == target
-        ]
-    except Exception as exc:
-        log.warning(
-            "PAPER STRATEGY ATTRIBUTION | source=trades | status=UNAVAILABLE | reason=%s",
-            exc.__class__.__name__,
-        )
-        return []
+    # Legacy trades.realized_pnl and SELL ledger net_pnl omit BUY fees.
+    # Unknown history is not an economic win, loss, or promotion sample.
+    return _EconomicsHistory(unverified=True)
 
 
 def _holding_minutes(record: dict[str, Any]) -> float:
@@ -402,8 +374,16 @@ def strategy_economics(signal: Any) -> StrategyEconomics:
     ttl = max(15.0, _number(os.getenv("PAPER_STRATEGY_ECON_CACHE_SECONDS", "60"), 60.0))
     cached = _CACHE.get(cache_key)
     now = time.monotonic()
+    # Economic history can be cached, but authorization cannot: the same
+    # strategy/symbol can carry another model or a revoked evidence tier.
+    validated = model_validation_ok(signal)
+    tier = paper_model_tier(signal)
     if cached and now - cached[0] <= ttl:
-        return cached[1]
+        previous = cached[1]
+        return replace(previous, model_validated=validated, model_tier=tier,
+                       size_multiplier=_multiplier(sample_count=previous.sample_count,
+                           expectancy=previous.expectancy, profit_factor=previous.profit_factor,
+                           model_validated=validated, paper_tier=tier))
 
     records = _ledger_records(strategy, symbol)
     pnls = [_number(item.get("net_pnl")) for item in records]
@@ -412,8 +392,6 @@ def strategy_economics(signal: Any) -> StrategyEconomics:
     gross_win = sum(wins)
     gross_loss = abs(sum(losses))
     pf = gross_win / gross_loss if gross_loss > 0 else (999.0 if gross_win > 0 else 0.0)
-    validated = model_validation_ok(signal)
-    tier = paper_model_tier(signal)
     expectancy = sum(pnls) / len(pnls) if pnls else 0.0
     multiplier = _multiplier(
         sample_count=len(records),
@@ -437,6 +415,7 @@ def strategy_economics(signal: Any) -> StrategyEconomics:
         size_multiplier=multiplier,
         model_validated=validated,
         model_tier=tier,
+        unverified_history=bool(getattr(records, "unverified", False)),
     )
     _CACHE[cache_key] = (now, result)
     return result
@@ -484,12 +463,21 @@ def estimated_round_trip_cost_pct(signal: Any) -> float:
 
     if value('paper_pricing_cost_unavailable', False) is True:
         return float('inf')
+    def cost(component: Any) -> float:
+        if isinstance(component, bool):
+            return float("inf")
+        try:
+            parsed = float(component)
+        except (ValueError, TypeError, OverflowError):
+            return float("inf")
+        return parsed if math.isfinite(parsed) and parsed >= 0 else float("inf")
+
     explicit = value("estimated_cost_pct", None)
     if explicit is not None:
-        return max(0.0, _number(explicit))
-    slippage = max(0.0, _number(value("expected_slippage_pct", value("slippage_pct", 0.165)), 0.165))
-    spread = max(0.0, _number(value("spread_pct", 0.0)))
-    fee = max(0.0, _number(value("fee_pct", os.getenv("PAPER_ESTIMATED_FEE_PCT", "0.10")), 0.10))
+        return cost(explicit)
+    slippage = cost(value("expected_slippage_pct", value("slippage_pct", 0.165)))
+    spread = cost(value("spread_pct", 0.0))
+    fee = cost(value("fee_pct", os.getenv("PAPER_ESTIMATED_FEE_PCT", "0.10")))
     return (2.0 * slippage) + (2.0 * fee) + spread
 
 
@@ -514,6 +502,8 @@ def fee_edge_allows_entry(signal: Any) -> tuple[bool, str, float | None, float]:
 
     if edge is None:
         economics = strategy_economics(signal)
+        if economics.unverified_history:
+            return False, "edge_unavailable_unverified_accounting_history", None, cost
         if (
             economics.sample_count >= min_samples
             and economics.expectancy < 0.0

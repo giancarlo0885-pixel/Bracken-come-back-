@@ -37,7 +37,13 @@ def test_canonical_ledger_casts_text_timestamps_before_epoch_filter(monkeypatch)
         row=lambda sql, params: {"started_at": start},
         rows=fake_rows,
     )
+    from contextlib import contextmanager
+    @contextmanager
+    def connect():
+        yield types.SimpleNamespace(execute=lambda sql, params=(): types.SimpleNamespace(fetchall=lambda: fake_database.rows(sql, params)))
+    fake_database.connect = connect
     monkeypatch.setitem(sys.modules, "database", fake_database)
+    monkeypatch.setattr(econ, "_verified_economics_records", lambda records, allocations: records)
 
     records = econ._ledger_records("oracle_council_v3")
 
@@ -52,7 +58,7 @@ def test_canonical_ledger_casts_text_timestamps_before_epoch_filter(monkeypatch)
     assert round(econ._holding_minutes(records[0]), 6) == 9.0
 
 
-def test_legacy_fallback_normalizes_dynamic_council_reason(monkeypatch):
+def test_legacy_fallback_never_supplies_unverified_profit(monkeypatch):
     start = datetime.now(timezone.utc) - timedelta(hours=1)
     exit_ = datetime.now(timezone.utc)
     calls = []
@@ -93,10 +99,16 @@ def test_legacy_fallback_normalizes_dynamic_council_reason(monkeypatch):
         row=lambda sql, params: {"started_at": start},
         rows=fake_rows,
     )
+    from contextlib import contextmanager
+    @contextmanager
+    def connect():
+        yield types.SimpleNamespace(execute=lambda sql, params=(): types.SimpleNamespace(fetchall=lambda: fake_database.rows(sql, params)))
+    fake_database.connect = connect
     monkeypatch.setitem(sys.modules, "database", fake_database)
+    monkeypatch.setattr(econ, "_verified_economics_records", lambda records, allocations: records)
 
     records = econ._ledger_records("oracle_council_v3")
 
-    assert len(records) == 1
-    assert records[0]["symbol"] == "NEAR-USD"
-    assert len(calls) == 2
+    assert records == []
+    assert len(calls) == 1
+    assert "FROM trade_ledger" in calls[0]

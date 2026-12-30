@@ -14,6 +14,7 @@ MIN_MATURE_SAMPLES = max(20, int(os.getenv("ORACLE_BRAIN_MATURE_SAMPLES", "30"))
 _SOURCE_BATCH = max(25, int(os.getenv("ORACLE_BRAIN_SOURCE_BATCH", "250")))
 _EPISODE_BATCH = max(25, int(os.getenv("ORACLE_BRAIN_EPISODE_BATCH", "250")))
 _ACCOUNTING_VERSION = "exact_round_trip_v1"
+_CANONICAL_GRAPH_VALIDATION = "verified_fill_lot_entry_v1"
 
 
 def _num(value: Any, default: float = 0.0) -> float:
@@ -668,6 +669,46 @@ def _sync_curated_crypto_history(conn: Any) -> int:
     return inserted
 
 
+def _verified_episode_metric(row: dict[str, Any], allocations: list[dict[str, Any]]) -> bool:
+    """An exact label in a derived metric is not a committed trade receipt."""
+    from paper_fill_provenance import attach_exact_fill_lot_evidence, close, _same_json
+    from paper_regime_economics_shadow import _round_trip_accounting
+
+    candidates = [a for a in allocations if a.get("trade_id") == row.get("trade_id")]
+    if len(candidates) != 1:
+        return False
+    evidence = candidates[0]
+    ledger, entry, lot = (evidence.get(key) for key in ("ledger", "entry_ledger", "lot"))
+    if not all(isinstance(value, dict) and value for value in (ledger, entry, lot)):
+        return False
+    if (ledger.get("side") != "SELL"
+            or any(row.get(key) != ledger.get(key) for key in
+                   ("trade_id", "market", "symbol", "strategy", "entry_signal_id", "entry_decision_id",
+                    "entry_forecast_id", "entry_quote_id"))
+            or any(not close(row.get(key), ledger.get(key), quantity=key=="quantity")
+                   for key in ("quantity", "entry_price", "exit_price"))
+            or any(_dt(row.get(key)) != _dt(ledger.get(key)) for key in ("entry_time", "exit_time"))):
+        return False
+    features = row.get("feature_snapshot")
+    if (not isinstance(features, dict) or not features
+            or not all(_same_json(features, other.get("feature_snapshot")) for other in (ledger, entry, lot))
+            or any(ledger.get("strategy") != other.get("strategy") for other in (entry, lot))):
+        return False
+    # The actual entry timestamp and decision must agree; do not certify
+    # retrospectively relabelled or missing entry features for the Brain.
+    decision = _dt(entry.get("decision_timestamp"))
+    entry_time = _dt(entry.get("entry_time"))
+    if (decision is None or entry_time is None or decision > entry_time
+            or any(_dt(other.get("decision_timestamp")) != decision for other in (ledger, lot))):
+        return False
+    tagged = attach_exact_fill_lot_evidence([ledger], candidates)
+    if not tagged or tagged[0].get("_fill_accounting_provenance") != "exact_fill_lot_v1":
+        return False
+    net, fees, provenance = _round_trip_accounting(None, ledger, allocations=candidates)
+    return (provenance == "exact_lot" and row.get("cost_provenance") == "exact_lot"
+            and close(net, row.get("round_trip_net_pnl")) and close(fees, row.get("round_trip_fees")))
+
+
 def _sync_trade_episodes(conn: Any, market: str, *, limit: int = _EPISODE_BATCH) -> tuple[int, int, int]:
     rows = list(
         conn.execute(
@@ -692,11 +733,28 @@ def _sync_trade_episodes(conn: Any, market: str, *, limit: int = _EPISODE_BATCH)
     skipped_provenance = 0
     latest_exit: datetime | None = None
     now = datetime.now(timezone.utc)
+    from paper_fill_provenance import load_fill_lot_allocations
+    trade_ids = [row["trade_id"] for row in rows if row.get("trade_id")]
+    allocations = load_fill_lot_allocations(conn, trade_ids=trade_ids, market=market) if trade_ids else []
+    by_trade = {}
+    for allocation in allocations:
+        by_trade.setdefault(allocation.get("trade_id"), []).append(allocation)
     for row in rows:
         episode = episode_from_row(dict(row), now=now)
+        if not _verified_episode_metric(dict(row), by_trade.get(row.get("trade_id"), [])):
+            episode = None
+            # Do not erase historical outcome or fabricate replacement cost.
+            # A previously materialized but now unsupported episode stops
+            # qualifying immediately when encountered by this bounded sync.
+            conn.execute("UPDATE oracle_brain_episodes SET provenance_status='partial' WHERE trade_id=%s AND market=%s AND provenance_status='exact'",
+                         (row.get("trade_id"), market))
         if episode is None:
             skipped_provenance += 1
             continue
+        # Only the materializer, after a successful committed graph check,
+        # can attest this result. Pure episode builders and old records lack it.
+        episode["outcome_snapshot"]["canonical_graph_validation"] = _CANONICAL_GRAPH_VALIDATION
+        episode["outcome_snapshot"]["canonical_graph_validated_at"] = now.isoformat()
         latest_exit = max(latest_exit or episode["exit_time"], episode["exit_time"]) if episode["exit_time"] else latest_exit
         existing_episode = conn.execute(
             "SELECT net_pnl,fees,return_pct,outcome_snapshot FROM oracle_brain_episodes WHERE episode_key=%s LIMIT 1",
@@ -732,6 +790,8 @@ def _sync_trade_episodes(conn: Any, market: str, *, limit: int = _EPISODE_BATCH)
             ON CONFLICT (episode_key) DO UPDATE SET
                 strategy=EXCLUDED.strategy,
                 regime=EXCLUDED.regime,
+                provenance_status=EXCLUDED.provenance_status,
+                feature_snapshot=EXCLUDED.feature_snapshot,
                 net_pnl=EXCLUDED.net_pnl,
                 fees=EXCLUDED.fees,
                 return_pct=EXCLUDED.return_pct,
@@ -824,7 +884,8 @@ def _sync_trade_episodes(conn: Any, market: str, *, limit: int = _EPISODE_BATCH)
 
 def _insert_regime_lesson(conn: Any, market: str, strategy: str, regime: str, summary: dict[str, Any]) -> int | None:
     polarity = str(summary["polarity"])
-    if polarity not in {"positive", "negative"}:
+    if (polarity not in {"positive", "negative"}
+            or summary.get("canonical_graph_validation") != _CANONICAL_GRAPH_VALIDATION):
         return None
     subject_key = f"regime:{_slug(market)}:{_slug(strategy)}:{_slug(regime)}"
     brain_key = f"evidence.{subject_key}"
@@ -845,6 +906,8 @@ def _insert_regime_lesson(conn: Any, market: str, strategy: str, regime: str, su
     accounting_changed = (
         prior_meta.get("accounting_version") != _ACCOUNTING_VERSION
         or prior_meta.get("cost_provenance") != "exact_lot"
+        or prior_meta.get("canonical_graph_validation") != _CANONICAL_GRAPH_VALIDATION
+        or sample_growth < 0
     )
 
     if active and not polarity_flip and not meaningful_growth and not accounting_changed:
@@ -879,6 +942,7 @@ def _insert_regime_lesson(conn: Any, market: str, strategy: str, regime: str, su
         "source_quality": 1.0,
         "accounting_version": _ACCOUNTING_VERSION,
         "cost_provenance": "exact_lot",
+        "canonical_graph_validation": _CANONICAL_GRAPH_VALIDATION,
     }
     inserted = conn.execute(
         """
@@ -930,6 +994,7 @@ def _sync_regime_lessons_and_queue(conn: Any, market: str) -> tuple[int, int]:
             WHERE market=%s AND provenance_status='exact'
               AND outcome_snapshot->>'accounting_version'='exact_round_trip_v1'
               AND outcome_snapshot->>'cost_provenance'='exact_lot'
+              AND outcome_snapshot->>'canonical_graph_validation'='verified_fill_lot_entry_v1'
             ORDER BY exit_time DESC
             LIMIT 3000
             """,
@@ -945,6 +1010,7 @@ def _sync_regime_lessons_and_queue(conn: Any, market: str) -> tuple[int, int]:
     queued = 0
     for (strategy, regime), cohort in grouped.items():
         summary = regime_summary(cohort)
+        summary["canonical_graph_validation"] = _CANONICAL_GRAPH_VALIDATION
         subject_key = f"regime:{_slug(market)}:{_slug(strategy)}:{_slug(regime)}"
         contradiction = conn.execute(
             """
@@ -1182,6 +1248,7 @@ def retrieve_brain_context(
         "market=%s", "provenance_status='exact'",
         "outcome_snapshot->>'accounting_version'='exact_round_trip_v1'",
         "outcome_snapshot->>'cost_provenance'='exact_lot'",
+        "outcome_snapshot->>'canonical_graph_validation'='verified_fill_lot_entry_v1'",
     ]
     params: list[Any] = [market]
     if symbol:

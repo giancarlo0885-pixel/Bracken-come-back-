@@ -28,13 +28,16 @@ class Result:
 
 
 class CounterfactualConn:
-    def __init__(self): self.insert=None
+    def __init__(self, prior_time="2026-09-22T09:55:00+00:00",future_time="2026-09-22T11:00:00+00:00",future_market="crypto"):
+        self.insert=None;self.prior_time=prior_time;self.future_time=future_time;self.future_market=future_market
     def execute(self,sql,params=()):
         compact=" ".join(sql.split())
         if "FROM oracle_decision_audit d" in compact:
             return Result(rows=[{"id":7,"market":"crypto","symbol":"BTC-USD","payload":{"price":100.0},"created_at":"2026-09-22T10:00:00+00:00"}])
-        if "FROM signals" in compact and "created_at::timestamptz >=" in compact:
-            return Result(one={"id":9,"price":102.0,"created_at":"2026-09-22T11:00:00+00:00"})
+        if "FROM signals" in compact and "DESC,id DESC" in compact:
+            return Result(one={"id":8,"price":100.0,"market":"crypto","symbol":"BTC-USD","created_at":self.prior_time})
+        if "FROM signals" in compact and "ASC,id ASC" in compact:
+            return Result(one={"id":9,"price":102.0,"market":self.future_market,"symbol":"BTC-USD","created_at":self.future_time})
         if "INSERT INTO oracle_counterfactual_outcomes" in compact:
             self.insert=params
             return Result()
@@ -87,7 +90,7 @@ def test_all_quantitative_validation_reads_require_complete_round_trip_costs():
     v.refresh_weaknesses(conn, market="crypto")
     v.evaluate_promotion_evidence(conn, "crypto")
     reads = [sql for sql, _ in conn.queries if "FROM oracle_brain_episodes" in sql]
-    assert len(reads) == 5
+    assert len(reads) == 3
     for sql in reads:
         assert "provenance_status='exact'" in sql
         assert "outcome_snapshot->>'accounting_version'='exact_round_trip_v1'" in sql
@@ -113,7 +116,7 @@ def test_missing_post_cost_evidence_is_unavailable_and_cannot_qualify():
 def test_promotion_calibration_uses_current_eligible_outcomes_not_legacy_cache():
     rows = [{"market": "crypto", "feature_snapshot": {"probability": 0.6},
              "return_pct": 1 if i < 12 else -1, "net_pnl": 1 if i < 12 else -1,
-             "exit_time": "2026-10-01T00:00:00+00:00"}
+             "exit_time": "2026-10-01T00:00:00+00:00","qualified":True,"fees":.1}
             for i in range(20)]
     conn = ValidationConn(stats={"samples": 20, "expectancy": 0.2,
                                 "gross_win": 12, "gross_loss": 8}, rows=rows)
@@ -156,3 +159,24 @@ def test_chronological_drawdown_settles_equal_exit_timestamps_together():
     assert v._chronological_drawdown(rows) == 2
     assert v._chronological_drawdown(list(reversed(rows))) == 2
     assert v._chronological_drawdown([]) is None
+
+
+def test_counterfactual_bounds_and_identity():
+    exact=CounterfactualConn(future_time="2026-09-22T11:05:00+00:00")
+    assert v.sync_counterfactuals(exact)["evaluated"]==1
+    assert exact.insert[10]==v.COUNTERFACTUAL_OBSERVATION_VERSION
+    for c in [CounterfactualConn(prior_time="2026-09-22T09:54:59+00:00"),
+              CounterfactualConn(future_time="2026-09-22T11:05:01+00:00"),
+              CounterfactualConn(future_time="2026-09-24T11:00:00+00:00"),
+              CounterfactualConn(future_market="cash")]:
+        assert v.sync_counterfactuals(c)["skipped"]==1
+        assert c.insert is None
+
+def test_calibration_rejects_boolean_probabilities_and_inconsistent_net_return():
+    rows=[{"market":"crypto","feature_snapshot":{"probability":True},"return_pct":1,"net_pnl":1},
+          {"market":"crypto","feature_snapshot":{"probability":.9},"return_pct":1,"net_pnl":-1}]
+    assert v._calibration_buckets(rows)=={}
+
+def test_ambiguous_nested_probability_cannot_invent_calibration():
+    assert v._deep_number({"left":{"probability":.9},"right":{"probability":.5}},("probability",)) is None
+    assert v._deep_number({"probability":.9,"chosen":{"probability_of_profit":.6}},("probability_of_profit","probability"))==.6

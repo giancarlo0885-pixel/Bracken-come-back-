@@ -76,6 +76,8 @@ def test_fee_edge_allows_positive_directional_forecast_that_clears_cost(monkeypa
 
 def test_fee_edge_preserves_exploration_when_edge_missing(monkeypatch):
     _paper(monkeypatch)
+    econ._CACHE.clear()
+    monkeypatch.setattr(econ, "_ledger_records", lambda *_: [])
     allowed, reason, edge, cost = econ.fee_edge_allows_entry({"strategy": "explore"})
     assert allowed is True
     assert reason == "edge_unavailable_insufficient_evidence_exploration"
@@ -264,7 +266,13 @@ def test_ledger_records_match_dynamic_entry_rationale_by_stable_key(monkeypatch)
             },
         ],
     )
+    from contextlib import contextmanager
+    @contextmanager
+    def connect():
+        yield types.SimpleNamespace(execute=lambda sql, params=(): types.SimpleNamespace(fetchall=lambda: fake_database.rows(sql, params)))
+    fake_database.connect = connect
     monkeypatch.setitem(sys.modules, "database", fake_database)
+    monkeypatch.setattr(econ, "_verified_economics_records", lambda records, allocations: records)
 
     records = econ._ledger_records("oracle_council_v3")
 

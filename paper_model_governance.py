@@ -8,7 +8,7 @@ import os
 from typing import Any, Iterable
 
 from capital_model_governance import model_governance_assessment
-from walk_forward_validation import valid_heldout_evidence
+from walk_forward_validation import heldout_scope_matches, unique_scope_symbols
 from database import rows
 from forecast_calibration import evaluate_probability_calibration
 
@@ -304,9 +304,10 @@ def assess_paper_model_evidence(
     latest = {}
     for item in sorted(recent, key=lambda item: _parse_ts(item.get("created_at")), reverse=True):
         latest.setdefault(str(item.get("symbol") or "").upper(), item)
-    passed = {symbol for symbol, item in latest.items()
+    passed = unique_scope_symbols({symbol:_json(item.get("metrics")) for symbol, item in latest.items()
               if str(item.get("status") or "").upper() == "PASS"
-              and valid_heldout_evidence(_json(item.get("metrics")))}
+              and heldout_scope_matches(_json(item.get("metrics")),model=model,model_version=model_version,
+                                        symbol=symbol,now=now,max_age_days=max_age_days,created_at=item.get("created_at"))})
     if assessment.paper_qualified and len(passed) < int(_thresholds()["minimum_distinct_symbols"]):
         return replace(assessment, paper_qualified=False,
                        tier=PAPER_EXPLORATORY if assessment.exploratory_eligible else RESEARCH,

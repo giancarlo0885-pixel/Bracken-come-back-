@@ -82,7 +82,7 @@ def _write_exact_close(conn, trade_id, *, brain=True, aeve=True):
         %s,'crypto','TEST-USD','oracle_council_v3','range',100,100.3,%s,%s,
         0.2,0.1,-0.2,0.5,'exact_lot',NULL,NULL,0)""", (trade_id, entry, exit_time))
     if brain:
-        outcome = {"accounting_version": "exact_round_trip_v1", "cost_provenance": "exact_lot",
+        outcome = {"accounting_version": "exact_round_trip_v1", "cost_provenance": "exact_lot", "canonical_graph_validation": "verified_fill_lot_entry_v1",
                    "outcome": "negative", "net_pnl": -0.2, "fees": 0.5,
                    "gross_pnl": 0.3, "entry_signal_id": "signal-1"}
         conn.execute("""INSERT INTO oracle_brain_episodes VALUES (

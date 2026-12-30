@@ -6,6 +6,7 @@ from pathlib import Path
 from unittest.mock import patch
 import inspect
 import json
+import pytest
 
 import database
 import oracle_brain
@@ -127,6 +128,7 @@ def test_episode_requires_exact_entry_provenance():
     assert episode["outcome_snapshot"]["mae_pct"] == -3.0
     assert episode["outcome_snapshot"]["accounting_version"] == "exact_round_trip_v1"
     assert episode["outcome_snapshot"]["cost_provenance"] == "exact_lot"
+    assert "canonical_graph_validation" not in episode["outcome_snapshot"]
 
 
 def _full_cost_trade():
@@ -217,6 +219,7 @@ def test_retrieved_brain_context_excludes_legacy_exit_only_cost_claims():
                 gated = (
                     "outcome_snapshot->>'accounting_version'='exact_round_trip_v1'" in query
                     and "outcome_snapshot->>'cost_provenance'='exact_lot'" in query
+                    and "outcome_snapshot->>'canonical_graph_validation'='verified_fill_lot_entry_v1'" in query
                 )
                 return _LearningResult([verified] if gated else [verified, legacy])
             return _LearningResult()
@@ -271,11 +274,39 @@ class _TradeLearningConnection:
         return _LearningResult()
 
 
-def test_episode_sync_uses_canonical_costs_without_duplicate_links():
+def _full_cost_graph():
+    from test_paper_exact_fill_research import exact_allocations
+    from datetime import datetime
+    closing = dict(_full_cost_trade(), side="SELL", broker_mode="PAPER", account_environment="PAPER")
+    closing["entry_time"] = datetime.fromisoformat(closing["entry_time"])
+    closing["exit_time"] = datetime.fromisoformat(closing["exit_time"])
+    closing["decision_timestamp"] = closing["entry_time"]
+    opening = dict(closing, trade_id="opening", side="BUY", fees=.25, gross_pnl=0.0,
+                   net_pnl=-.25, exit_price=None, exit_time=None)
+    for field in ("round_trip_net_pnl", "round_trip_fees", "cost_provenance"):
+        opening.pop(field)
+    links = exact_allocations([opening, closing], {closing["trade_id"]: "opening"})
+    for link in links:
+        link["lot"].update(feature_snapshot=closing["feature_snapshot"], strategy=closing["strategy"],
+                           decision_timestamp=closing["decision_timestamp"])
+    return links[1:]
+
+
+@pytest.fixture
+def canonical_graph(monkeypatch):
+    import paper_fill_provenance
+    links = _full_cost_graph()
+    monkeypatch.setattr(paper_fill_provenance, "load_fill_lot_allocations", lambda *args, **kwargs: links)
+    return links
+
+
+def test_episode_sync_uses_canonical_costs_without_duplicate_links(canonical_graph):
     conn = _TradeLearningConnection([_full_cost_trade()])
     assert learning._sync_trade_episodes(conn, "cash", limit=1) == (1, 0, 1)
     assert conn.existing["net_pnl"] == -0.15
     assert conn.existing["fees"] == 0.45
+    assert conn.existing["outcome_snapshot"]["canonical_graph_validation"] == "verified_fill_lot_entry_v1"
+    assert datetime.fromisoformat(conn.existing["outcome_snapshot"]["canonical_graph_validated_at"]).tzinfo is not None
     outcome_links = [params for query, params in conn.writes if "INSERT INTO oracle_brain_links(" in query]
     assert len(outcome_links) == 3
     produced = [params for params in outcome_links if params[2] == "produced"]
@@ -284,7 +315,7 @@ def test_episode_sync_uses_canonical_costs_without_duplicate_links():
     assert len([1 for query, _ in conn.writes if "INSERT INTO oracle_brain_links(" in query]) == 3
 
 
-def test_bounded_episode_sync_preserves_prior_accounting_snapshot_on_correction():
+def test_bounded_episode_sync_preserves_prior_accounting_snapshot_on_correction(canonical_graph):
     previous = {"outcome": "positive", "net_pnl": 0.1, "fees": 0.2, "entry_signal_id": "entry-signal"}
     conn = _TradeLearningConnection([_full_cost_trade()], {
         "net_pnl": 0.1, "fees": 0.2, "return_pct": 0.1, "outcome_snapshot": previous,
@@ -304,7 +335,7 @@ def test_bounded_episode_sync_preserves_prior_accounting_snapshot_on_correction(
     assert not any("INSERT INTO oracle_brain_links(" in query for query, _ in conn.writes)
 
 
-def test_episode_sync_does_not_publish_unknown_costs_as_exact():
+def test_episode_sync_does_not_publish_unknown_costs_as_exact(canonical_graph):
     conn = _TradeLearningConnection([{**_full_cost_trade(), "round_trip_net_pnl": None}])
     assert learning._sync_trade_episodes(conn, "cash", limit=1) == (0, 1, 0)
     assert conn.existing is None
@@ -316,6 +347,7 @@ def test_regime_lessons_exclude_unmarked_historical_exit_only_outcomes():
         def execute(self, query, params=()):
             assert "outcome_snapshot->>'accounting_version'='exact_round_trip_v1'" in query
             assert "outcome_snapshot->>'cost_provenance'='exact_lot'" in query
+            assert "outcome_snapshot->>'canonical_graph_validation'='verified_fill_lot_entry_v1'" in query
             return _LearningResult()
 
     assert learning._sync_regime_lessons_and_queue(Conn(), "cash") == (0, 0)
@@ -334,6 +366,8 @@ def test_mature_lesson_supersedes_old_exit_only_claim_without_erasing_it():
     summary = learning.regime_summary([
         {"net_pnl": 1.0, "fees": 0.45, "freshness_score": 1.0}
     ] * learning.MIN_MATURE_SAMPLES)
+    assert learning._insert_regime_lesson(Conn(), "cash", "dip_rebound", "range", summary) is None
+    summary["canonical_graph_validation"] = "verified_fill_lot_entry_v1"
     assert learning._insert_regime_lesson(Conn(), "cash", "dip_rebound", "range", summary) == 8
     assert any("SET status='superseded'" in query and params == (7,) for query, params in writes)
     entry = next(params for query, params in writes if "INSERT INTO oracle_brain_entries(" in query)
@@ -341,6 +375,7 @@ def test_mature_lesson_supersedes_old_exit_only_claim_without_erasing_it():
     assert entry[4] == 7
     assert metadata["accounting_version"] == "exact_round_trip_v1"
     assert metadata["cost_provenance"] == "exact_lot"
+    assert metadata["canonical_graph_validation"] == "verified_fill_lot_entry_v1"
     assert not any("DELETE" in query for query, _ in writes)
 
 
@@ -382,12 +417,12 @@ def test_brain_snapshot_surfaces_learning_memory_select_only(monkeypatch):
         if "from oracle_brain_episodes" in query.lower():
             return [{
                 "episode_key": "trade:T1", "trade_id": "T1", "market": "cash", "symbol": "ABC",
-                "strategy": "dip_rebound", "regime": "trend_up", "entry_time": None,
+                "strategy": "dip_rebound", "regime": "trend_up", "entry_time": "2026-09-19T00:00:00+00:00",
                 "exit_time": "2026-09-20T00:00:00+00:00", "net_pnl": 5.0, "fees": 0.2,
                 "return_pct": 1.0, "mfe_pct": 2.0, "mae_pct": -0.5,
                 "provenance_status": "exact", "source_quality": 1.0,
                 "freshness_score": 0.95, "confidence": 0.98,
-                "outcome_snapshot": {"accounting_version": "exact_round_trip_v1", "cost_provenance": "exact_lot"}, "tags": [],
+                "outcome_snapshot": {"accounting_version": "exact_round_trip_v1", "cost_provenance": "exact_lot", "canonical_graph_validation":"verified_fill_lot_entry_v1", "canonical_graph_validated_at":"2026-09-20T00:00:00+00:00"}, "tags": [],
             }]
         if "from oracle_brain_links" in query.lower():
             return [{
@@ -479,3 +514,28 @@ def test_brain_lifecycle_provenance_joins_canonical_trade_ledger():
     assert "t.entry_signal_id IS NOT NULL" in source
     assert "t.feature_snapshot IS NOT NULL" in source
     assert "WHERE entry_signal_id IS NOT NULL AND feature_snapshot IS NOT NULL" not in source
+
+
+@pytest.mark.parametrize("failure", ["missing_link", "false_profit", "retrospective_features", "wrong_strategy", "future_decision"])
+def test_materializer_rejects_metric_false_provenance(canonical_graph, failure):
+    from datetime import timedelta
+    from copy import deepcopy
+    trade = deepcopy(_full_cost_trade())
+    if failure == "missing_link":
+        canonical_graph.clear()
+    elif failure == "false_profit":
+        trade["round_trip_net_pnl"] = 10.0
+    elif failure == "retrospective_features":
+        trade["feature_snapshot"] = {"cheating": True}
+        canonical_graph[0]["ledger"]["feature_snapshot"] = trade["feature_snapshot"]
+    elif failure == "wrong_strategy":
+        trade["strategy"] = "perfect-hindsight"
+        canonical_graph[0]["ledger"]["strategy"] = trade["strategy"]
+    elif failure == "future_decision":
+        for key in ("ledger", "entry_ledger", "lot"):
+            canonical_graph[0][key]["decision_timestamp"] = canonical_graph[0]["entry_ledger"]["entry_time"] + timedelta(days=1)
+    conn = _TradeLearningConnection([trade], {"net_pnl": 10.0, "fees": .45,
+                  "return_pct": 10.0, "outcome_snapshot": {"outcome": "positive"}})
+    assert learning._sync_trade_episodes(conn, "cash", limit=1) == (0, 1, 0)
+    assert not any("INSERT INTO oracle_brain_episodes(" in query for query, _ in conn.writes)
+    assert any("SET provenance_status='partial'" in query for query, _ in conn.writes)

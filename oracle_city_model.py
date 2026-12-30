@@ -601,7 +601,7 @@ def _brain_growth_snapshot(
         """SELECT
                (SELECT COUNT(*)::int FROM oracle_brain_entries) AS durable_lessons,
                (SELECT COUNT(*)::int FROM oracle_brain_sources WHERE status <> 'retired') AS observations,
-               (SELECT COUNT(*)::int FROM oracle_brain_episodes WHERE provenance_status='exact') AS exact_outcomes,
+               (SELECT COUNT(*)::int FROM oracle_brain_episodes WHERE provenance_status='exact' AND outcome_snapshot->>'canonical_graph_validation'='verified_fill_lot_entry_v1') AS exact_outcomes,
                (SELECT COUNT(*)::int FROM oracle_brain_links) AS relationships,
                (SELECT COUNT(*)::int FROM oracle_brain_contradictions WHERE status='active') AS active_contradictions,
                (SELECT MAX(last_sync_at) FROM oracle_brain_learning_state) AS last_learning_sync""",
