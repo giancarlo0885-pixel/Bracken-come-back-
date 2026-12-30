@@ -122,16 +122,36 @@ class PublicResearchData:
         return frame
 
 
-def select_instruments(metadata, requested):
+def select_instruments(metadata, requested, *, held=()):
+    # Preserve the BTC/ETH reference anchors and strict four-instrument ceiling.
+    # Reserve remaining slots for eligible existing positions, even when they
+    # are absent from the opportunity watchlist. Never guess legacy aliases.
     selected = {'BTC/USD':'BTC-USD', 'ETH/USD':'ETH-USD'}
-    # Fixed ceiling and exact display symbols; never guess legacy aliases.
-    for symbol in sorted(set(requested)):
+    held = {s for s in held if isinstance(s, str)}
+    requested = {s for s in requested if isinstance(s, str)}
+    # Deterministic within each tier; a duplicate never consumes another slot.
+    for symbol in sorted(held) + sorted(requested - held):
+        if len(selected) >= 4:
+            break
+        if not symbol.endswith('-USD') or not symbol[:-4].isalnum():
+            continue
         pair = symbol.replace('-','/')
+        if pair in selected:
+            continue
         row = metadata.get(pair, {})
-        if (len(selected) < 4 and symbol.endswith('-USD') and symbol[:-4].isalnum()
-                and row.get('status') == 'online' and row.get('base') == symbol[:-4]
-                and row.get('quote') == 'USD' and row.get('aclass_base') == 'currency'):
-            selected[pair] = symbol
+        if not (isinstance(row, dict) and row.get('status') == 'online'
+                and row.get('base') == symbol[:-4] and row.get('quote') == 'USD'
+                and row.get('aclass_base') == 'currency'):
+            continue
+        if symbol in held:
+            # A paper holding needs valid product rules too. A subscription
+            # alone is not evidence that it can obtain a verified paper quote.
+            from kraken_paper_pricing import validate_rules
+            try:
+                validate_rules(symbol, metadata)
+            except (ValueError, TypeError, KeyError):
+                continue
+        selected[pair] = symbol
     return selected
 
 

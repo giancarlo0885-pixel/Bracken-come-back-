@@ -51,6 +51,7 @@ def fill_evidence_db():
             root = Path(__file__).parent / "migrations"
             setup.execute((root / "20260830_paper_execution_accounting.sql").read_text())
             setup.execute((root / "20261014_atomic_paper_fill_execution_links.sql").read_text())
+            setup.execute((root / "20261230_paper_flat_inventory_epoch.sql").read_text())
 
         def connection():
             return psycopg.connect(dsn, options=options, row_factory=dict_row)
@@ -67,7 +68,7 @@ def fill_evidence_db():
             cleanup.execute(sql.SQL("DROP SCHEMA {} CASCADE").format(sql.Identifier(schema)))
 
 
-def _seed_graph(conn):
+def _seed_graph(conn, *, flat_epoch=False):
     """Use the production atomic writer; no reader-specific fabricated links."""
     from paper_execution_accounting import _record_order_and_fill
     entry = datetime.now(timezone.utc) - timedelta(hours=2)
@@ -82,13 +83,14 @@ def _seed_graph(conn):
              entry_price, price if side == "SELL" else None, gross, gross-fees, fees,
              "signal:"+lot_id, "decision:"+lot_id, "forecast:"+lot_id, "quote:"+lot_id))
 
-    def execution(side, q, price, fee, gross, event, links):
+    def execution(side, q, price, fee, gross, event, links, *, inventory_was_flat=False):
         trade_id = conn.execute("""INSERT INTO trades(market,symbol,side,quantity,price,value,realized_pnl,created_at)
             VALUES('crypto','TEST-USD',%s,%s,%s,%s,%s,%s) RETURNING id""",
             (side, q, price, q*price, gross, event.isoformat())).fetchone()["id"]
         _record_order_and_fill(conn, execution_trade_id=trade_id, market="crypto", symbol="TEST-USD",
             side=side, quantity=q, price=price, reference_price=price, fee_amount=fee,
-            requested_notional=q*price, lot_links=links, quote={"provider":"test"}, reason="test")
+            requested_notional=q*price, lot_links=links, quote={"provider":"test"}, reason="test",
+            inventory_was_flat=inventory_was_flat)
         return trade_id
 
     for lot_id, q, price, fee in (("lot-a", 2, 100, .2), ("lot-b", 3, 101, .6)):
@@ -96,7 +98,8 @@ def _seed_graph(conn):
             %s,'crypto','TEST-USD',%s,%s,%s,%s,0,'PAPER','PAPER')""",
             (lot_id, entry.isoformat(), price, fee, q))
         ledger("buy:"+lot_id, lot_id, "BUY", q, price, price, fee, entry)
-        execution("BUY", q, price, fee, 0, entry, [(lot_id,"buy:"+lot_id,q)])
+        execution("BUY", q, price, fee, 0, entry, [(lot_id,"buy:"+lot_id,q)],
+                  inventory_was_flat=(flat_epoch and lot_id == "lot-a"))
     ledger("sell:a", "lot-a", "SELL", 2, 103, 100, .6, exit_time)
     ledger("sell:b:first", "lot-b", "SELL", 1, 103, 101, .3, exit_time)
     execution("SELL", 3, 103, .9, 8, exit_time,
@@ -434,3 +437,31 @@ def test_paper_book_evidence_commits_atomically_and_rollback_preserves_canonical
     with reader() as conn:
         assert conn.execute('SELECT COUNT(*) AS n FROM trades').fetchone()['n']==count
         assert conn.execute('SELECT COUNT(*) AS n FROM paper_fill_price_evidence').fetchone()['n']==1
+
+
+def test_postgres_new_flat_epoch_does_not_certify_old_unlinked_close(fill_evidence_db):
+    """Real atomic writer/loader in a disposable schema, then read-only replay."""
+    from paper_exit_research import reconcile_fifo
+    connection, reader = fill_evidence_db
+    with connection() as writer:
+        _seed_graph(writer, flat_epoch=True)
+        original = writer.execute("SELECT * FROM trade_ledger WHERE trade_id='sell:a'").fetchone()
+        old_entry = datetime.fromisoformat(original['entry_time']) - timedelta(hours=2)
+        old_exit = old_entry + timedelta(minutes=20)
+        writer.execute("""INSERT INTO trade_ledger SELECT 'obsolete-legacy-close',market,symbol,side,quantity,
+            %s,%s,entry_price,exit_price,gross_pnl,net_pnl,fees,broker_mode,account_environment,
+            entry_signal_id,entry_decision_id,entry_forecast_id,entry_quote_id
+            FROM trade_ledger WHERE trade_id='sell:a'""", (old_entry.isoformat(),old_exit.isoformat()))
+    with reader() as conn:
+        ledger = conn.execute('SELECT * FROM trade_ledger ORDER BY trade_id').fetchall()
+        before = {t:conn.execute('SELECT * FROM '+t+' ORDER BY 1').fetchall() for t in
+                  ('paper_fills','trade_ledger','position_lots','paper_fill_lot_links')}
+        evidence = load_fill_lot_allocations(conn,market='crypto')
+        rows = attach_exact_fill_lot_evidence(ledger,evidence)
+        assert [row['trade_id'] for row in rows if row.get('_canonical_inventory_epoch_start')] == ['buy:lot-a']
+        report = reconcile_fifo(rows,require_fill_fee_evidence=True)
+        assert report['qualified_fifo_closes'] == 3
+        assert report['closes'][0]['trade_id'] == 'obsolete-legacy-close'
+        assert report['closes'][0]['net_pnl'] is None
+        assert report['net_pnl'] == pytest.approx(7.9)
+        assert before == {t:conn.execute('SELECT * FROM '+t+' ORDER BY 1').fetchall() for t in before}

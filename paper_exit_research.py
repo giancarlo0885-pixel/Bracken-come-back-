@@ -15,7 +15,7 @@ import math
 from typing import Any
 
 log = logging.getLogger("paper-exit-research")
-REPORT_VERSION = "canonical-fifo-exit-research-v4-terminal-precision"
+REPORT_VERSION = "canonical-fifo-exit-research-v5-flat-epoch"
 POST_EXIT_MINUTES = (15, 60, 240)
 REPORT_DETAIL_LIMIT = 250
 TOLERANCE = Decimal("0.000001")
@@ -123,6 +123,7 @@ def reconcile_fifo(fills: list[dict[str, Any]], metrics: dict[str, dict[str, Any
     metrics, prices = metrics or {}, prices or {}
     as_of = as_of or datetime.now(timezone.utc)
     unique, tainted, events = {}, set(), []
+    taint_times = defaultdict(list)
     diagnostics = defaultdict(int)
     for raw in fills:
         row = dict(raw)
@@ -139,8 +140,13 @@ def reconcile_fifo(fills: list[dict[str, Any]], metrics: dict[str, dict[str, Any
                 diagnostics["duplicate_fill"] += 1
             else:
                 diagnostics["conflicting_fill_identity"] += 1
-                tainted.add(key)
-                tainted.add((str(unique[identity].get("market") or ""), str(unique[identity].get("symbol") or "")))
+                previous = unique[identity]
+                previous_key = (str(previous.get("market") or ""), str(previous.get("symbol") or ""))
+                previous_time = timestamp(previous.get("entry_time") if previous.get("side") == "BUY" else previous.get("exit_time"))
+                tainted.update((key, previous_key))
+                # Conflicting source identity invalidates both event times.
+                taint_times[key].append(event_time)
+                taint_times[previous_key].append(previous_time)
             continue
         unique[identity] = row
         side = str(row.get("side") or "").upper()
@@ -151,6 +157,7 @@ def reconcile_fifo(fills: list[dict[str, Any]], metrics: dict[str, dict[str, Any
                 or price is None or price <= 0 or qty is None or qty <= 0 or fee is None or fee < 0):
             diagnostics["invalid_fill_evidence"] += 1
             tainted.add(key)
+            taint_times[key].append(event_time)
             continue
         if event_time > as_of:
             diagnostics["future_fill"] += 1
@@ -159,6 +166,20 @@ def reconcile_fifo(fills: list[dict[str, Any]], metrics: dict[str, dict[str, Any
     lots = defaultdict(deque)
     closes = []
     for when, _, identity, key, side, price, qty, fee, row in sorted(events, key=lambda item: item[:3]):
+        # The atomic writer observed a genuinely flat canonical position and
+        # locked lot inventory at this BUY. Old unreconciled ledger history
+        # cannot supply opening quantities for the new episode. No historical
+        # close is upgraded and a newer/ambiguous corrupt event remains fatal.
+        if (side == "BUY" and row.get("_canonical_inventory_epoch_start") is True
+                and row.get("_fill_accounting_provenance") == "exact_fill_lot_v1"
+                and row.get("_canonical_entry_trade_id") == identity
+                and row.get("_canonical_fill_id") == row.get("_canonical_entry_fill_id")
+                and all(t is not None and t < when for t in taint_times[key])):
+            if lots[key] or key in tainted:
+                diagnostics["historical_fifo_inventory_isolated"] += 1
+            lots[key].clear()
+            tainted.discard(key)
+            diagnostics["verified_flat_inventory_epoch"] += 1
         if key in tainted:
             diagnostics["tainted_symbol_fill"] += 1
             continue
@@ -232,7 +253,8 @@ def reconcile_fifo(fills: list[dict[str, Any]], metrics: dict[str, dict[str, Any
                 lots[key].popleft()
         if remaining > 0:
             diagnostics["unmatched_sell"] += 1
-            tainted.add(key)  # Do not qualify later trades after an unknown inventory gap.
+            tainted.add(key)  # Do not qualify until a verified flat-inventory BUY epoch.
+            taint_times[key].append(when)
         confirmed_exit_fee = number(row.get("_canonical_fill_fee"))
         exit_fee = confirmed_exit_fee if confirmed_exit_fee is not None else fee
         fee_evidence_verified = (entry_fees_verified and confirmed_exit_fee is not None

@@ -13,9 +13,9 @@ from capital_model_governance import apply_model_governance
 from config import FORECAST_MODEL_VERSION
 from database import connect, row, rows, utc_now
 from forecast_calibration import evaluate_probability_calibration
-from forecasting import forecast_price
+from forecasting import forecast_price, CRYPTO_CAUSAL_MODEL, CRYPTO_CAUSAL_MODEL_VERSION
 from market_data import get_history, history_matches_symbol
-from walk_forward_validation import _baseline_probabilities, _close, _regime_from_past, temporal_leakage_probe
+from walk_forward_validation import _baseline_probabilities, _close, _regime_from_past, temporal_leakage_probe, heldout_cost_evidence, closed_validation_history
 
 
 log = logging.getLogger("capital-model-evidence-runtime")
@@ -83,6 +83,7 @@ def _recent_evidence(model: str, model_version: str) -> dict[str, int]:
             FROM walk_forward_validation_runs
             WHERE model=%s AND COALESCE(model_version,'')=COALESCE(%s,'')
               AND created_at >= %s
+              AND metrics->'heldout_cost_evidence'->>'protocol'='heldout_cost_v1'
             """,
             (model, model_version, cutoff.isoformat()),
         ) or {}
@@ -160,6 +161,11 @@ def _build_symbol_evidence(
     history = get_history(symbol, period=period, interval=interval)
     if history is None or history.empty or not history_matches_symbol(history, symbol) or "Close" not in history.columns:
         return {"symbol": symbol, "status": "HISTORY_UNAVAILABLE", "sample_count": 0}
+    history = closed_validation_history(history, interval)
+    # Fixed rolling window bounds research work and preserves predictor's
+    # 2,400-bar training window; no increase in data/API requests.
+    if model == CRYPTO_CAUSAL_MODEL:
+        history = history.tail(5000)
     if len(history) <= minimum_history_bars + horizon_bars:
         return {"symbol": symbol, "status": "INSUFFICIENT_HISTORY", "sample_count": 0}
 
@@ -187,7 +193,7 @@ def _build_symbol_evidence(
             )
         except Exception:
             forecast = None
-        if forecast is None:
+        if forecast is None or getattr(forecast, "model", None) != model or getattr(forecast, "model_version", None) != model_version:
             continue
 
         decision_price = _finite(close.iloc[decision_position])
@@ -196,8 +202,9 @@ def _build_symbol_evidence(
             continue
         realized_move_pct = (outcome_price / decision_price - 1.0) * 100.0
         predicted_move_pct = _finite(getattr(forecast, "expected_move_pct", None))
-        probability_up = _finite(getattr(forecast, "probability_up", None), 0.5)
-        probability_up = min(1.0, max(0.0, probability_up))
+        probability_up = _finite(getattr(forecast, "probability_up", None), float("nan"))
+        if not 0 <= probability_up <= 1:
+            continue
         target_price = _finite(getattr(forecast, "target_price", None))
         mape = abs(target_price - outcome_price) / outcome_price * 100.0 if target_price > 0 else abs(predicted_move_pct - realized_move_pct)
         baseline = _baseline_probabilities(close.iloc[: decision_position + 1])
@@ -271,7 +278,8 @@ def _build_symbol_evidence(
         if regime_metrics
         else False
     )
-    passed = all(
+    heldout = heldout_cost_evidence(history, records, minimum_history_bars=minimum_history_bars, horizon_bars=horizon_bars, stride=stride, asset_class=asset_class, source_interval=interval)
+    passed = heldout["passed"] and all(
         [
             sample_count >= min_samples,
             bool(leakage["strict_ordering"]),
@@ -288,7 +296,7 @@ def _build_symbol_evidence(
     )
     status = "PASS" if passed else "INSUFFICIENT_OR_FAILED_EVIDENCE"
     run_id = f"wf:{uuid.uuid4()}"
-    metrics_with_benchmark = {**metrics, "beats_all_baselines": beats_all_baselines}
+    metrics_with_benchmark = {**metrics, "beats_all_baselines": beats_all_baselines, "heldout_cost_evidence": heldout}
     created_at = utc_now()
 
     with connect() as conn:
@@ -390,6 +398,13 @@ def refresh_capital_model_evidence(*, force: bool = False) -> list[dict[str, Any
     results: list[dict[str, Any]] = []
 
     for model, model_version in _execution_models():
+        if (model, model_version) == (CRYPTO_CAUSAL_MODEL, CRYPTO_CAUSAL_MODEL_VERSION):
+            model_period, model_interval, model_horizon = "60d", "5m", 3
+        elif (model, model_version) == ("log-return diffusion", FORECAST_MODEL_VERSION):
+            model_period, model_interval, model_horizon = period, interval, horizon_bars
+        else:
+            results.append({"model": model, "model_version": model_version, "status": "UNSUPPORTED_MODEL_IDENTITY", "eligible_for_approval": False})
+            continue
         if not force and _evidence_current(model, model_version):
             assessment = apply_model_governance(model, model_version)
             results.append(
@@ -412,9 +427,9 @@ def refresh_capital_model_evidence(*, force: bool = False) -> list[dict[str, Any
                         symbol,
                         model,
                         model_version,
-                        period=period,
-                        interval=interval,
-                        horizon_bars=horizon_bars,
+                        period=model_period,
+                        interval=model_interval,
+                        horizon_bars=model_horizon,
                         minimum_history_bars=minimum_history_bars,
                         stride=stride,
                     )

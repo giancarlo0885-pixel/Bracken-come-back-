@@ -423,8 +423,15 @@ class KrakenReferenceService:
                 if now_mono - opened > 15 and set(self.state.books) != set(self.symbols):
                     raise BookIntegrityError("snapshot_timeout")
                 # Heartbeats/pongs never refresh a book's exchange/receipt timestamps.
-                if any(self.state.quote(symbol, utc_now()) is None for symbol in self.state.books):
-                    raise BookIntegrityError("stale_book")
+                # The mandatory anchors keep their existing stale-session
+                # reconnect guard. An idle expanded instrument (e.g. PAXG)
+                # may have no book changes for >10s; an individual stale quote
+                # is unavailable, but must not disconnect independently fresh
+                # anchors. Any suspect incoming payload, missed initial
+                # snapshot, or socket liveness failure still fails the session.
+                for symbol in self.state.books:
+                    if self.state.quote(symbol, utc_now()) is None and symbol in SYMBOLS:
+                        raise BookIntegrityError("stale_book")
                 if now_mono - last_ping >= 5:
                     ws.send(json.dumps({"method": "ping", "req_id": 2}))
                     last_ping = now_mono
@@ -446,6 +453,37 @@ class KrakenReferenceService:
         self.state.counts.update(counts)
         self.reference_history = {s:deque(maxlen=128) for s in self.symbols.values()}
 
+    def refresh_coverage(self, conn, discovery):
+        """Re-evaluate exact held-symbol priority between WebSocket sessions.
+
+        Read only the paper positions' identities from the already elected
+        owner's DB connection. Fail closed to the established base coverage
+        when holdings or instrument discovery cannot be read. This never
+        updates a position, quote, fee, or timestamp.
+        """
+        from kraken_research_data import select_instruments
+        selected = dict(SYMBOLS)
+        try:
+            rows = conn.execute(
+                "SELECT symbol FROM positions WHERE market=%s AND quantity>0 ORDER BY symbol",
+                ("crypto",)).fetchall()
+            held = {r["symbol"] for r in rows if isinstance(r.get("symbol"), str) and r["symbol"]}
+            metadata = discovery.instruments()
+            selected = select_instruments(metadata, self.research_symbols, held=held)
+            log.info("KRAKEN RESEARCH COVERAGE | status=DISCOVERED | held=%d | held_subscribed=%d | held_not_subscribed=%d | subscriptions=%d",
+                     len(held), len(held.intersection(selected.values())),
+                     len(held.difference(selected.values())), len(selected))
+        except Exception as exc:
+            log.warning("KRAKEN RESEARCH COVERAGE | status=DISCOVERY_UNAVAILABLE | reason=%s", type(exc).__name__)
+        if selected != self.symbols:
+            with self.lock:
+                counts = self.state.counts.copy()
+                self.symbols = selected
+                self.state = ReferenceBooks(self.symbols)
+                self.state.counts.update(counts)
+                self.reference_history = {s:deque(maxlen=128) for s in self.symbols.values()}
+                self.primary = {s:v for s,v in self.primary.items() if s in self.symbols.values()}
+
     def _run(self):
         attempt = 0
         while not self.stop_event.is_set():
@@ -457,16 +495,16 @@ class KrakenReferenceService:
                         continue
                     conn.execute("SET statement_timeout='3s'")
                     conn.execute(STATE_DDL)
+                    discovery = None
                     if self.research_symbols is not None:
-                        from kraken_research_data import PublicResearchData, select_instruments
-                        try:
-                            metadata = PublicResearchData().instruments()
-                            self.symbols = select_instruments(metadata, self.research_symbols)
-                        except Exception as exc:
-                            log.warning('KRAKEN RESEARCH COVERAGE | status=DISCOVERY_UNAVAILABLE | reason=%s', type(exc).__name__)
-                        self.state = ReferenceBooks(self.symbols)
-                        self.reference_history = {s:deque(maxlen=128) for s in self.symbols.values()}
+                        from kraken_research_data import PublicResearchData
+                        discovery = PublicResearchData()
+                    expansion_rejected = False
                     while not self.stop_event.is_set():
+                        # Metadata is cached under the existing shared budget.
+                        # No DB or network I/O added to the per-message hot path.
+                        if discovery is not None and not expansion_rejected:
+                            self.refresh_coverage(conn, discovery)
                         started = time.monotonic()
                         initial_updates = self.state.counts["updates"]
                         try:
@@ -478,6 +516,7 @@ class KrakenReferenceService:
                             self.state.counts["connection_failures"] += 1
                             if reason == 'subscription_error' and len(self.symbols) > 2:
                                 self.restrict_base_coverage()
+                                expansion_rejected = True
                                 log.warning('KRAKEN RESEARCH COVERAGE | status=EXPANSION_REJECTED | retained=BTC/USD,ETH/USD')
                             log.warning("KRAKEN REFERENCE | status=%s | execution_authority=NONE", reason)
                         self.publish(conn)
@@ -508,7 +547,11 @@ def install_kraken_reference(worker):
             or getattr(worker, "_kraken_reference_service", None) is not None):
         return False
     from kraken_primary_research import enabled
-    research_symbols = list(getattr(worker, 'WATCHLISTS', {}).get('crypto', {})) if enabled() else None
+    from kraken_paper_pricing import enabled as paper_pricing_enabled
+    # Held coverage is required for Kraken paper portfolio marks even when
+    # optional discretionary research is disabled.
+    research_symbols = (list(getattr(worker, 'WATCHLISTS', {}).get('crypto', {}))
+                        if enabled() else [] if paper_pricing_enabled() else None)
     service = KrakenReferenceService()
     service.research_symbols = research_symbols
     pricing = getattr(worker,'_coinbase_paper_pricing',None)

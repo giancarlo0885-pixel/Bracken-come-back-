@@ -4,6 +4,8 @@ from dataclasses import dataclass, asdict
 from datetime import datetime, timezone, timedelta
 import json
 import os
+import math
+from walk_forward_validation import valid_heldout_evidence
 from typing import Any, Iterable
 
 from database import rows
@@ -75,7 +77,7 @@ def assess_model_evidence(
     recent: list[dict[str, Any]] = []
     for item in evidence_rows:
         created = _parse_ts(item.get("created_at"))
-        if created is None or created < cutoff:
+        if created is None or created < cutoff or created > now:
             continue
         if str(item.get("model") or "") != str(model):
             continue
@@ -85,7 +87,10 @@ def assess_model_evidence(
 
     passing: list[dict[str, Any]] = []
     failed_reasons: list[str] = []
-    for item in recent:
+    latest_by_symbol = {}
+    for item in sorted(recent, key=lambda item: _parse_ts(item.get("created_at")), reverse=True):
+        latest_by_symbol.setdefault(str(item.get("symbol") or "").upper(), item)
+    for item in latest_by_symbol.values():
         metrics = _json(item.get("metrics"))
         leakage = _json(item.get("leakage_checks"))
         brier_skill = metrics.get("brier_skill_score")
@@ -93,17 +98,19 @@ def assess_model_evidence(
         accuracy = metrics.get("directional_accuracy")
         status_pass = str(item.get("status") or "").upper() == "PASS"
         leak_pass = leakage.get("strict_ordering") is True and _json(leakage.get("future_mutation_probe")).get("ok") is True
-        metric_pass = (
-            brier_skill is not None and float(brier_skill) >= min_brier_skill
-            and ece is not None and float(ece) <= max_ece
-            and accuracy is not None and float(accuracy) >= min_accuracy
-            and metrics.get("beats_all_baselines") is True
-        )
-        if status_pass and leak_pass and metric_pass:
+        try:
+            metric_pass = (all(not isinstance(v, bool) and math.isfinite(float(v)) for v in (brier_skill, ece, accuracy))
+                           and float(brier_skill) >= min_brier_skill and 0 <= float(ece) <= max_ece
+                           and min_accuracy <= float(accuracy) <= 1 and metrics.get("beats_all_baselines") is True)
+        except (ValueError, TypeError):
+            metric_pass = False
+        if status_pass and leak_pass and metric_pass and valid_heldout_evidence(metrics):
             passing.append(item)
         else:
             failed_reasons.append(str(item.get("run_id") or item.get("symbol") or "run") + " failed governance evidence")
 
+    # Repeated runs of the same historical window do not multiply evidence.
+    passing = list({(item.get("symbol"), _json(item.get("metrics"))["heldout_cost_evidence"]["history_digest"]): item for item in passing}.values())
     distinct_symbols = len({str(item.get("symbol") or "").upper() for item in passing if item.get("symbol")})
     eligible = len(passing) >= min_pass_runs and distinct_symbols >= min_symbols
     current = str(current_status or model_status(model, model_version).value).lower()

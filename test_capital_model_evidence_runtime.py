@@ -37,7 +37,7 @@ def test_evidence_current_requires_runs_symbols_and_calibration(monkeypatch) -> 
 
 
 def test_refresh_does_not_regenerate_current_evidence(monkeypatch) -> None:
-    monkeypatch.setattr(evidence, "_execution_models", lambda: [("m", "v")])
+    monkeypatch.setattr(evidence, "_execution_models", lambda: [("log-return diffusion", evidence.FORECAST_MODEL_VERSION)])
     monkeypatch.setattr(evidence, "_evidence_current", lambda *args: True)
     monkeypatch.setattr(
         evidence,
@@ -77,7 +77,7 @@ def test_symbol_evidence_persists_run_and_deduplicatable_samples(monkeypatch) ->
         evidence,
         "forecast_price",
         lambda past, **kwargs: SimpleNamespace(
-            probability_up=0.55,
+            model="log-return diffusion", model_version="v-test", probability_up=0.55,
             expected_move_pct=0.5,
             target_price=float(past["Close"].iloc[-1]) * 1.005,
         ),

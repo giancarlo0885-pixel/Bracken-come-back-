@@ -8,8 +8,10 @@ import pandas as pd
 
 
 MODEL_NAME = "crypto selective flow reversal"
-MODEL_VERSION = "v45-flow-shadow"
+LEGACY_MODEL_VERSION = "v45-flow-shadow"
+MODEL_VERSION = "v45-flow-shadow-v2"
 SUPPORTED_SYMBOLS = frozenset({"BTC-USD", "ETH-USD"})
+CANDLE_MINUTES = 5
 HORIZON_BARS = 3
 MIN_VALIDATION_SAMPLES = 50
 MIN_VALIDATION_ACCURACY = 0.52
@@ -88,7 +90,25 @@ def predict_v45_flow_shadow(history: pd.DataFrame, symbol: str) -> dict[str, Any
     if close is None or quote_volume is None or taker_quote is None:
         return {**base, "status": "ABSTAIN", "reason": "missing_flow_fields"}
 
-    log_close = np.log(close.where(close > 0.0))
+    # A row-based shift represents a fifteen-minute target only for a
+    # continuous sequence of closed, aligned five-minute bars. Do not sort,
+    # deduplicate, interpolate, or infer missing outcomes.
+    index = history.index
+    interval = pd.Timedelta(minutes=CANDLE_MINUTES)
+    if (not isinstance(index, pd.DatetimeIndex) or index.tz is None
+            or index.hasnans or not index.is_unique or not index.is_monotonic_increasing
+            or not (index == index.floor(interval)).all()
+            or index[-1] > pd.Timestamp.now(tz="UTC")
+            or not ((index[1:] - index[:-1]) == interval).all()):
+        return {**base, "status": "ABSTAIN", "reason": "invalid_or_noncontiguous_bar_times"}
+    if (not np.isfinite(close.to_numpy(dtype=float)).all()
+            or not np.isfinite(quote_volume.to_numpy(dtype=float)).all()
+            or not np.isfinite(taker_quote.to_numpy(dtype=float)).all()
+            or (close <= 0.0).any() or (quote_volume < 0.0).any()
+            or (taker_quote < 0.0).any() or (taker_quote > quote_volume).any()):
+        return {**base, "status": "ABSTAIN", "reason": "invalid_flow_or_price_evidence"}
+
+    log_close = np.log(close)
     lag_return = log_close.diff(HORIZON_BARS)
     forward_return = log_close.shift(-HORIZON_BARS) - log_close
     rolling_quote = quote_volume.rolling(HORIZON_BARS).sum()
@@ -99,7 +119,7 @@ def predict_v45_flow_shadow(history: pd.DataFrame, symbol: str) -> dict[str, Any
     table = pd.DataFrame(
         {
             "lag_return": lag_return,
-            "target_up": (forward_return > 0.0).astype(float),
+            "target_up": (forward_return > 0.0).astype(float).where(forward_return.notna()),
             "shock": shock,
             "flow": flow,
             "alignment": np.sign(lag_return) * flow,
@@ -160,7 +180,7 @@ def predict_v45_flow_shadow(history: pd.DataFrame, symbol: str) -> dict[str, Any
         return {**base, "status": "ABSTAIN", "reason": "calibrated_edge_too_small"}
 
     current = table.iloc[-1]
-    if current.isna().any():
+    if current[["lag_return", "shock", "flow", "alignment"]].isna().any():
         return {**base, "status": "ABSTAIN", "reason": "current_features_unavailable"}
     event_ok = bool(current["shock"] >= shock_threshold and abs(current["flow"]) >= flow_threshold)
     if require_alignment:

@@ -1778,6 +1778,7 @@ def _record_buy_attribution(
     now: str,
     risk_snapshot: dict[str, Any] | None = None,
     execution_trade_id: int | None = None,
+    position_was_flat: bool = False,
 ) -> None:
     conn.execute("SELECT pg_advisory_xact_lock_shared(%s)", (ENTRY_EVIDENCE_RETENTION_LOCK,))
     bucket = _lot_bucket_from_signal(signal, market)
@@ -1793,6 +1794,16 @@ def _record_buy_attribution(
     score = safe_float(signal_value(signal, "score", None), None) if signal is not None else None
     trade_id = f"ledger-buy:{uuid.uuid4()}"
     lot_id = f"lot:{uuid.uuid4()}"
+    # The caller has already locked the market portfolio and position rows.
+    # An absent canonical position is not sufficient if older open lots still
+    # exist. Only both independently empty sources establish a clean epoch.
+    inventory_was_flat = False
+    if position_was_flat is True and execution_trade_id is not None and globals().get("_paper_execution_accounting_installed", False):
+        open_lot = conn.execute(
+            "SELECT lot_id FROM position_lots WHERE market=%s AND symbol=%s AND quantity_remaining<>0 FOR UPDATE",
+            (market, symbol),
+        ).fetchone()
+        inventory_was_flat = open_lot is None
     conn.execute(
         """
         INSERT INTO position_lots (
@@ -1881,6 +1892,7 @@ def _record_buy_attribution(
             fee_amount=fees, requested_notional=audit_context.get("requested_notional"),
             lot_links=[(lot_id, trade_id, quantity)], quote=quote,
             reason=str(audit_context.get("buy_reason") or "entry"),
+            inventory_was_flat=inventory_was_flat,
         )
 
 
@@ -2818,6 +2830,9 @@ def _buy(
                 "SELECT * FROM positions WHERE market=%s FOR UPDATE",
                 (market,),
             ).fetchall()
+            # Event time must reflect the serialized inventory observation,
+            # not when a contender started waiting on the portfolio lock.
+            now = utc_now()
             active_positions = list(current_positions)
             execution_portfolio = dict(portfolio_record)
             margin_repayment = 0.0
@@ -3165,6 +3180,7 @@ def _buy(
                 now=now,
                 risk_snapshot=entry_risk_snapshot,
                 execution_trade_id=bought_trade["id"],
+                position_was_flat=not any(safe_text(p.get("symbol")).upper() == symbol for p in current_positions),
             )
             _complete_execution_claim(conn, execution_key)
 

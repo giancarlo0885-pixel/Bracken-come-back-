@@ -20,7 +20,7 @@ ANNOTATIONS = (
     "_canonical_fill_fee", "_canonical_fill_id", "_canonical_lot_id",
     "_canonical_entry_trade_id", "_canonical_entry_fill_id",
     "_canonical_entry_fill_fee", "_canonical_entry_quantity",
-    "_canonical_lot_terminal_close",
+    "_canonical_lot_terminal_close", "_canonical_inventory_epoch_start",
     "_fill_accounting_provenance",
 )
 
@@ -321,5 +321,7 @@ def attach_exact_fill_lot_evidence(
         # Original event-time intent, not the lot's later/current inventory.
         # Caller-supplied annotations/status cannot establish this proof.
         row["_canonical_lot_terminal_close"] = stored.get("side") == "SELL" and stored.get("status") == "CLOSED"
+        if stored.get("side") == "BUY" and fill.get("inventory_was_flat") is True:
+            row["_canonical_inventory_epoch_start"] = True
         result.append(row)
     return result

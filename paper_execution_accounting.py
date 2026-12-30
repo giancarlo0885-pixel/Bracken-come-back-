@@ -228,6 +228,7 @@ def _record_order_and_fill(
     lot_links: list[tuple[str, str, float]],
     quote: dict[str, Any] | None,
     reason: str,
+    inventory_was_flat: bool = False,
 ) -> None:
     """Persist an exact trade/order/fill/lot graph in the execution transaction.
 
@@ -242,6 +243,8 @@ def _record_order_and_fill(
     executed_price = _positive(price)
     reference = _positive(reference_price)
     fee = _non_negative(fee_amount)
+    if type(inventory_was_flat) is not bool or (inventory_was_flat and side != "BUY"):
+        raise ValueError("a paper FIFO epoch must start with a BUY")
     if not market or not symbol or side not in {"BUY", "SELL"}:
         raise ValueError("paper audit requires an exact market, symbol, and side")
     if not execution_trade_id or qty is None or executed_price is None or reference is None or fee is None:
@@ -381,6 +384,11 @@ def _record_order_and_fill(
             (fill_id,model_version,quote_id,evidence,execution_authority)
             VALUES (%s,%s,%s,%s::jsonb,'PAPER_SIMULATION_ONLY')""",
             (fill_id, data["paper_price_model"], data["quote_id"], json.dumps(evidence,allow_nan=False,default=str)))
+    if inventory_was_flat:
+        # Only a freshly observed empty position AND lot inventory in the
+        # active BUY transaction can start a new accounting epoch. Existing
+        # historical fills remain NULL; there is deliberately no backfill.
+        conn.execute("UPDATE paper_fills SET inventory_was_flat=TRUE WHERE fill_id=%s", (fill_id,))
     for lot_id, ledger_trade_id, link_qty in lot_links:
         conn.execute(
             """INSERT INTO paper_fill_lot_links(
@@ -406,7 +414,60 @@ def _closed_lot_memory_outcome(rows: list[dict[str, Any]]) -> dict[str, Any] | N
         totals["quantity"] += qty
         totals["net_pnl"] += net
         totals["entry_cost_basis"] += basis
-    return {**totals, "cost_provenance": "exact_fifo_round_trip_v1"}
+    return totals
+
+
+def _verified_closed_lot_memory_outcome(rows: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """Only committed, explicitly linked fill/lot fees can teach the Brain.
+
+    The risk-reducing SELL has already committed. A historical synthetic lot,
+    missing graph or unavailable verification leaves learning unavailable; it
+    does not prevent that close or rewrite historical costs.
+    """
+    import database
+    from paper_fill_provenance import attach_exact_fill_lot_evidence, load_fill_lot_allocations, number, close
+
+    outcome = _closed_lot_memory_outcome(rows)
+    if not outcome or len(rows) != 1:
+        # Trade DNA accepts one original entry identity. Do not attribute a
+        # multi-entry aggregate to the first lot; per-lot research handles it.
+        return None
+    ids = [row.get("trade_id") for row in rows]
+    if any(not isinstance(trade_id, str) or not trade_id for trade_id in ids) or len(set(ids)) != len(ids):
+        return None
+    try:
+        with database.connect() as conn:
+            conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            persisted = conn.execute("SELECT * FROM trade_ledger WHERE trade_id=ANY(%s)", (ids,)).fetchall()
+            if len(persisted) != len(ids):
+                return None
+            tagged = attach_exact_fill_lot_evidence(persisted, load_fill_lot_allocations(conn, trade_ids=ids))
+    except Exception as exc:
+        log.warning("Committed paper cost evidence unavailable: %s", type(exc).__name__)
+        return None
+    by_id = {row["trade_id"]: row for row in tagged}
+    for row in rows:
+        evidence = by_id.get(row["trade_id"], {})
+        if evidence.get("_fill_accounting_provenance") != "exact_fill_lot_v1" or evidence.get("side") != "SELL":
+            return None
+        # Compare event identity/economics to the same in-memory SELL that
+        # generated this memory outcome. Use the committed BUY's actual fee.
+        if any(evidence.get(field) != row.get(field) for field in ("market", "symbol", "entry_signal_id", "entry_decision_id", "entry_forecast_id", "entry_quote_id")):
+            return None
+        quantity = number(evidence.get("quantity"))
+        entry_quantity = number(evidence.get("_canonical_entry_quantity"))
+        entry_fee = number(evidence.get("_canonical_entry_fill_fee"))
+        exit_fee = number(evidence.get("_canonical_fill_fee"))
+        gross = number(evidence.get("gross_pnl"))
+        price = number(evidence.get("entry_price"))
+        if any(value is None for value in (quantity, entry_quantity, entry_fee, exit_fee, gross, price)) or entry_quantity <= 0:
+            return None
+        allocated_entry_fee = entry_fee * quantity / entry_quantity
+        if (not close(quantity, row.get("quantity"), quantity=True)
+                or not close(gross - allocated_entry_fee - exit_fee, row.get("round_trip_net_pnl"))
+                or not close(quantity * price + allocated_entry_fee, row.get("entry_cost_basis"))):
+            return None
+    return {**outcome, "cost_provenance": "exact_fifo_round_trip_v1"}
 
 
 def install_paper_execution_accounting(market_worker_module: Any | None = None) -> None:
@@ -483,12 +544,13 @@ def install_paper_execution_accounting(market_worker_module: Any | None = None) 
         rows = original_record_sell(conn, **kwargs)
         position = kwargs.get("position") or {}
         symbol = str(position.get("symbol") or kwargs.get("symbol") or "").upper().strip()
-        context.setdefault("closed_outcomes", {})[(str(kwargs.get("market")), symbol)] = _closed_lot_memory_outcome(rows)
+        context.setdefault("closed_outcomes", {})[(str(kwargs.get("market")), symbol)] = rows
         return rows
 
     def fee_aware_memory(**kwargs: Any):
         context = _fee_context.get()
-        outcome = context.get("closed_outcomes", {}).get((str(kwargs.get("market")), str(kwargs.get("symbol") or "").upper().strip()))
+        closed_rows = context.get("closed_outcomes", {}).get((str(kwargs.get("market")), str(kwargs.get("symbol") or "").upper().strip()))
+        outcome = _verified_closed_lot_memory_outcome(closed_rows or [])
         quantity = _finite(kwargs.get("quantity"), float("nan"))
         if (outcome is None or not math.isfinite(quantity)
                 or abs(quantity - outcome["quantity"]) > max(1e-9, abs(quantity) * 1e-9)):

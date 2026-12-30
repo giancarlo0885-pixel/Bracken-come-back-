@@ -1,0 +1,50 @@
+from datetime import datetime, timezone
+import pandas as pd
+import pytest
+from walk_forward_validation import heldout_cost_evidence, closed_validation_history, valid_heldout_evidence
+from capital_model_governance import assess_model_evidence
+
+def fixture():
+    n=520
+    prices=[100+i*.015 for i in range(n)]
+    df=pd.DataFrame({"Open": prices,"Close": prices},index=pd.date_range("2025-01-01",periods=n,freq="5min",tz="UTC"))
+    records=[{"decision_position": i,"probability_up":.95,"predicted_move_pct":3.0,"realized_move_pct":.015}
+              for i in range(20,n-1)]
+    return df,records
+
+def evidence(df,records):
+    return heldout_cost_evidence(df,records,minimum_history_bars=40,horizon_bars=1,stride=1,asset_class="crypto",source_interval="5m")
+
+def test_directionally_correct_but_cost_negative_cannot_pass():
+    df,records=fixture()
+    result=evidence(df,records)
+    assert result["coverage"] == 1
+    assert result["net_return_sum_pct"]["candidate"] < 0
+    assert not result["passed"]
+
+def test_sparse_coverage_keeps_benchmark_economics_and_fails():
+    df,records=fixture()
+    all_result=evidence(df,records)
+    sparse_result=evidence(df,records[::23])
+    assert sparse_result["coverage"] < .1
+    assert sparse_result["net_return_sum_pct"]["buy_hold"] == all_result["net_return_sum_pct"]["buy_hold"]
+    assert not sparse_result["passed"]
+
+def test_gap_or_duplicate_cannot_pass():
+    df,records=fixture()
+    assert not evidence(df.drop(df.index[330]),records)["chronological"]
+    with pytest.raises(ValueError):
+        closed_validation_history(pd.concat([df,df.iloc[[-1]]]),"5m")
+
+def test_unclosed_candle_removed():
+    now=pd.Timestamp.now(tz="UTC")
+    df=pd.DataFrame({"Close":[100,200]},index=[now-pd.Timedelta(minutes=10),now-pd.Timedelta(minutes=1)])
+    assert len(closed_validation_history(df,"5m")) == 1
+
+def test_legacy_positive_and_false_string_rejected():
+    assert not valid_heldout_evidence({"heldout_cost_evidence":{"protocol":"heldout_cost_v1","passed":"false"}})
+    now=datetime.now(timezone.utc)
+    rows=[dict(model="m",model_version="v",symbol=s,run_id=s,created_at=now,status="PASS",
+               metrics=dict(brier_skill_score=.2,expected_calibration_error=.01,directional_accuracy=.6,beats_all_baselines=True),
+               leakage_checks=dict(strict_ordering=True,future_mutation_probe=dict(ok=True))) for s in ("A","B","C")]
+    assert not assess_model_evidence("m","v",rows,current_status="shadow",now=now).eligible_for_approval

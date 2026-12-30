@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+from walk_forward_validation import valid_heldout_evidence
 from typing import Any
 
 
@@ -42,6 +43,9 @@ def regime_validation_ok(signal: Any) -> tuple[bool, str]:
     ).strip()
     if not model:
         return False, "model_identity_missing"
+    symbol = str(_signal_value(signal, "symbol", "") or "").strip().upper()
+    if not symbol or not version:
+        return False, "model_scope_missing"
 
     min_regimes = max(1, int(os.getenv("PAPER_MODEL_MIN_VALIDATED_REGIMES", "2")))
     min_samples = max(5, int(os.getenv("PAPER_MODEL_MIN_REGIME_SAMPLES", "20")))
@@ -53,21 +57,24 @@ def regime_validation_ok(signal: Any) -> tuple[bool, str]:
 
         evidence = rows(
             """
-            SELECT regime_metrics, status, created_at
+            SELECT regime_metrics, metrics, status, created_at
             FROM walk_forward_validation_runs
             WHERE model=%s AND COALESCE(model_version,'')=COALESCE(%s,'')
+              AND symbol=%s AND created_at <= NOW() AND created_at >= NOW()-INTERVAL '30 days'
             ORDER BY created_at DESC
             LIMIT 12
             """,
-            (model, version),
+            (model, version, symbol),
         )
     except Exception:
         return False, "regime_evidence_unavailable"
 
     passed: set[str] = set()
     observed: set[str] = set()
-    for run in evidence:
+    for run in evidence[:1]:
         if str(run.get("status") or "").upper() != "PASS":
+            continue
+        if not valid_heldout_evidence(_json(run.get("metrics"))):
             continue
         regimes = _json(run.get("regime_metrics"))
         for regime, payload in regimes.items():

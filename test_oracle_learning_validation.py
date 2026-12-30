@@ -72,7 +72,7 @@ class ValidationConn:
         if "INSERT INTO oracle_paper_promotion_evidence" in sql:
             self.promotion = params
             return Result()
-        if "AVG(net_pnl) AS expectancy" in sql:
+        if "AVG(net_pnl) FILTER (WHERE qualified) AS expectancy" in sql:
             return Result(one=self.stats)
         if "SELECT market,feature_snapshot,return_pct" in sql:
             return Result(rows=self.rows)

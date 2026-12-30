@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass
 import json
+import hashlib
 import math
 import os
 import uuid
@@ -12,7 +13,7 @@ import pandas as pd
 
 from database import connect, utc_now
 from forecast_calibration import evaluate_probability_calibration
-from forecasting import forecast_price
+from forecasting import forecast_price, interval_minutes
 
 
 @dataclass(frozen=True)
@@ -111,6 +112,106 @@ def _benchmark_payload(records: list[dict[str, Any]], field: str) -> dict[str, A
     return _metric_payload(converted)
 
 
+VALIDATION_PROTOCOL = "heldout_cost_v1"
+
+
+def closed_validation_history(history, interval):
+    if not isinstance(history.index, pd.DatetimeIndex) or history.index.tz is None:
+        raise ValueError("validation needs timezone-aware timestamps")
+    if not history.index.is_monotonic_increasing or not history.index.is_unique:
+        raise ValueError("validation needs strictly increasing unique timestamps")
+    return history.loc[history.index + pd.Timedelta(minutes=interval_minutes(interval)) <= pd.Timestamp.now(tz="UTC")].copy()
+
+
+def heldout_cost_evidence(history, records, *, minimum_history_bars, horizon_bars, stride, asset_class, source_interval):
+    """Research screen, never fills. Fixed last half, non-overlapping labels,
+    next-bar entry rather than the decision close, identical periods/costs
+    for all benchmarks. Missing bars/forecasts count against coverage."""
+    start = max(minimum_history_bars - 1, len(history) // 2)
+    step = max(stride, horizon_bars + 1)
+    positions = list(range(start, len(history) - horizon_bars, step))
+    by_pos = {item["decision_position"]: item for item in records}
+    costs = 2.0 if asset_class == "crypto" else 1.0
+    # Stress assumptions, not historical fee/fill provenance. No cost value
+    # can authorize trades; this is a minimum research screen only.
+    baselines = ("coin_flip", "base_rate", "previous_direction", "momentum_5")
+    returns = {key: [] for key in ("candidate", "cash", "buy_hold", *baselines)}
+    eligible = []
+    index = history.index
+    chronological = isinstance(index, pd.DatetimeIndex) and index.is_monotonic_increasing and index.is_unique and index.tz is not None
+    if chronological and asset_class == "crypto":
+        cadence = pd.Timedelta(minutes=interval_minutes(source_interval))
+        chronological = bool((index.to_series().diff().dropna() == cadence).all())
+    if not chronological or "Open" not in history.columns:
+        positions = []
+    for pos in positions:
+        item = by_pos.get(pos)
+        price = _finite(history["Open"].iloc[pos+1])
+        exit_price = _finite(history["Close"].iloc[pos+horizon_bars])
+        if price <= 0 or exit_price <= 0:
+            continue
+        probability = _finite((item or {}).get("probability_up"), float("nan"))
+        predicted = _finite((item or {}).get("predicted_move_pct"), float("nan"))
+        valid = item is not None and not isinstance(item.get("probability_up"), bool) and 0 <= probability <= 1 and math.isfinite(predicted)
+        move = (exit_price / price - 1) * 100
+        candidate = move - costs if valid and probability > .5 and predicted > costs else 0.0
+        returns["candidate"].append(candidate)
+        returns["cash"].append(0.0)
+        returns["buy_hold"].append(move-costs)
+        baseline = _baseline_probabilities(_close(history).iloc[:pos+1])
+        for name in baselines:
+            returns[name].append(move-costs if baseline[name] > .5 else 0.0)
+        if valid:
+            eligible.append(item)
+    # Abstention means remain cash, never selectively omit benchmark return.
+    # Require complete price coverage; all baseline economics include abstentions.
+    coverage = len(eligible) / len(positions) if positions else 0.0
+    calibration = _metric_payload(eligible)
+    benchmark_calibration = {name: _benchmark_payload(eligible, f"baseline_{name}") for name in baselines}
+    sums = {name: math.fsum(values) for name, values in returns.items()}
+    trades = sum(value != 0 for value in returns["candidate"])
+    min_samples = max(30, int(os.getenv("CAPITAL_MIN_WALK_FORWARD_SAMPLES", "100")))
+    brier = calibration.get("brier_score")
+    baseline_scores = [m.get("brier_score") for m in benchmark_calibration.values()]
+    passed = bool(chronological and len(returns["candidate"]) == len(positions) and coverage >= .8 and len(eligible) >= min_samples and trades >= 30
+                  and sums["candidate"] > max(sums[name] for name in sums if name != "candidate")
+                  and brier is not None and all(v is not None and brier < v for v in baseline_scores)
+                  and _finite(calibration.get("expected_calibration_error"), 1.0) <= float(os.getenv("CAPITAL_MAX_ECE", ".12"))
+                  and _finite(calibration.get("brier_skill_score"), -1.0) >= float(os.getenv("CAPITAL_MIN_BRIER_SKILL", ".02"))
+                  and _finite(calibration.get("directional_accuracy"), 0.0) >= float(os.getenv("CAPITAL_MIN_DIRECTIONAL_ACCURACY", ".52")))
+    identity = hashlib.sha256(pd.util.hash_pandas_object(history[["Open","Close"]], index=True).values.tobytes()).hexdigest() if "Open" in history.columns else ""
+    return {"protocol": VALIDATION_PROTOCOL, "passed": passed, "coverage": coverage,
+            "eligible": len(eligible), "opportunities": len(positions), "trades": trades,
+            "cost_assumption_pct": costs, "cost_provenance": "stress_assumption_not_fills",
+            "net_return_sum_pct": sums, "calibration": calibration,
+            "benchmark_calibration": benchmark_calibration,
+            "chronological": bool(chronological), "holdout_start": str(index[start]) if start < len(index) else None,
+            "holdout_end": str(index[-1]), "history_digest": identity}
+
+
+def valid_heldout_evidence(metrics):
+    evidence = metrics.get("heldout_cost_evidence")
+    if not isinstance(evidence, dict):
+        return False
+    net = evidence.get("net_return_sum_pct")
+    if not isinstance(net, dict) or set(net) != {"candidate", "cash", "buy_hold", "coin_flip", "base_rate", "previous_direction", "momentum_5"}:
+        return False
+    if not all(not isinstance(v, bool) and math.isfinite(_finite(v, float("nan"))) for v in net.values()):
+        return False
+    if float(net["candidate"]) <= max(float(v) for k,v in net.items() if k != "candidate"):
+        return False
+    return (isinstance(evidence, dict) and evidence.get("protocol") == VALIDATION_PROTOCOL
+            and evidence.get("passed") is True and evidence.get("chronological") is True
+            and .8 <= _finite(evidence.get("coverage"), -1) <= 1
+            and evidence.get("cost_provenance") == "stress_assumption_not_fills"
+            and _finite(evidence.get("cost_assumption_pct"), 0) >= 1
+            and _finite(evidence.get("eligible"), -1) >= max(30, int(os.getenv("CAPITAL_MIN_WALK_FORWARD_SAMPLES", "100")))
+            and 30 <= _finite(evidence.get("trades"), -1) <= _finite(evidence.get("eligible"), -1)
+            and _finite(evidence.get("eligible"), -1) <= _finite(evidence.get("opportunities"), -1)
+            and abs(_finite(evidence.get("coverage"), -1) - _finite(evidence.get("eligible"), 0) / max(1, _finite(evidence.get("opportunities"), 0))) < 1e-9
+            and isinstance(evidence.get("history_digest"), str) and len(evidence["history_digest"]) == 64)
+
+
 def temporal_leakage_probe(
     history: pd.DataFrame,
     *,
@@ -192,9 +293,15 @@ def evaluate_forecast_walk_forward(
     if len(history) <= minimum_history_bars + horizon_bars:
         raise ValueError("insufficient history for walk-forward validation")
 
+    from forecasting import CRYPTO_CAUSAL_MODEL, CRYPTO_CAUSAL_MODEL_VERSION, FORECAST_MODEL_VERSION
+    if (model, model_version) not in {("log-return diffusion", FORECAST_MODEL_VERSION), (CRYPTO_CAUSAL_MODEL, CRYPTO_CAUSAL_MODEL_VERSION)}:
+        raise ValueError("unsupported model identity")
     symbol = str(symbol or "").upper().strip()
     asset = str(asset_class or ("crypto" if symbol.endswith("-USD") else "stock")).lower()
     market_name = str(market or ("crypto" if asset == "crypto" else "cash")).lower()
+    # Most providers timestamp bar starts. Conservatively omit any bar
+    # whose entire interval is not yet elapsed, even for close-labeled history.
+    history = closed_validation_history(history, source_interval)
     close = _close(history)
     records: list[dict[str, Any]] = []
     ordering_violations = 0
@@ -211,7 +318,7 @@ def evaluate_forecast_walk_forward(
             model=model,
             model_version=model_version,
         )
-        if forecast is None:
+        if forecast is None or getattr(forecast, "model", None) != model or getattr(forecast, "model_version", None) != model_version:
             continue
         decision_price = _finite(close.iloc[decision_position])
         outcome_price = _finite(close.iloc[outcome_position])
@@ -282,7 +389,8 @@ def evaluate_forecast_walk_forward(
         for name, item in regime_metrics.items()
         if name != "unknown"
     ) if regime_metrics else False
-    passed = all(
+    heldout = heldout_cost_evidence(history, records, minimum_history_bars=minimum_history_bars, horizon_bars=horizon_bars, stride=stride, asset_class=asset, source_interval=source_interval)
+    passed = heldout["passed"] and all(
         [
             sample_count >= min_samples,
             bool(leakage["strict_ordering"]),
@@ -308,7 +416,7 @@ def evaluate_forecast_walk_forward(
         minimum_history_bars=minimum_history_bars,
         sample_count=sample_count,
         fold_count=max(1, math.ceil(sample_count / 50)) if sample_count else 0,
-        metrics={**metrics, "beats_all_baselines": beats_all_baselines},
+        metrics={**metrics, "beats_all_baselines": beats_all_baselines, "heldout_cost_evidence": heldout},
         regime_metrics=regime_metrics,
         benchmarks=benchmarks,
         leakage_checks=leakage,

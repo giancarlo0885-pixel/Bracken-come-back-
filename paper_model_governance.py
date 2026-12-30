@@ -8,6 +8,7 @@ import os
 from typing import Any, Iterable
 
 from capital_model_governance import model_governance_assessment
+from walk_forward_validation import valid_heldout_evidence
 from database import rows
 from forecast_calibration import evaluate_probability_calibration
 
@@ -271,7 +272,7 @@ def assess_paper_model_evidence(
         if str(item.get("model_version") or "") != str(model_version):
             continue
         created = _parse_ts(item.get("created_at"))
-        if created is None or created < cutoff:
+        if created is None or created < cutoff or created > now:
             continue
         recent.append(item)
 
@@ -290,7 +291,7 @@ def assess_paper_model_evidence(
             if str(item.get("symbol") or "").strip()
         }
     )
-    return classify_paper_model_metrics(
+    assessment = classify_paper_model_metrics(
         model,
         model_version,
         metrics,
@@ -298,6 +299,19 @@ def assess_paper_model_evidence(
         recent_walk_forward_runs=len(recent),
         distinct_symbols=distinct_symbols,
     )
+    # Preserve bounded exploratory policy; positive qualification requires
+    # current cost-inclusive held-out evidence, not legacy calibration alone.
+    latest = {}
+    for item in sorted(recent, key=lambda item: _parse_ts(item.get("created_at")), reverse=True):
+        latest.setdefault(str(item.get("symbol") or "").upper(), item)
+    passed = {symbol for symbol, item in latest.items()
+              if str(item.get("status") or "").upper() == "PASS"
+              and valid_heldout_evidence(_json(item.get("metrics")))}
+    if assessment.paper_qualified and len(passed) < int(_thresholds()["minimum_distinct_symbols"]):
+        return replace(assessment, paper_qualified=False,
+                       tier=PAPER_EXPLORATORY if assessment.exploratory_eligible else RESEARCH,
+                       reasons=[*assessment.reasons, "cost-inclusive held-out evidence insufficient"])
+    return assessment
 
 
 

@@ -116,6 +116,11 @@ def test_final_sell_publishes_learning_only_after_atomic_execution_commit(monkey
 
     monkeypatch.setattr(oracle_bot, "record_closed_trade_memory", learn)
     monkeypatch.setattr(accounting, "_record_order_and_fill", persist)
+    def verify_committed_rows(rows):
+        assert not conn.active and conn.committed
+        calculated = accounting._closed_lot_memory_outcome(rows)
+        return {**calculated, "cost_provenance": "exact_fifo_round_trip_v1"}
+    monkeypatch.setattr(accounting, "_verified_closed_lot_memory_outcome", verify_committed_rows)
     accounting.install_paper_execution_accounting()
     result = oracle_bot._execute_close_position(
         "crypto", {"symbol": "TEST-USD", "quantity": 1, "average_price": 100},

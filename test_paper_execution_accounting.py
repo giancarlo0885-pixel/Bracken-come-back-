@@ -264,6 +264,10 @@ def test_runtime_brain_handoff_charges_entry_and_exit_fees_once(monkeypatch):
     monkeypatch.setenv("EXECUTION_MODE", "paper")
     monkeypatch.setattr(reality, "simulate_fill", reality.simulate_fill)
     monkeypatch.setattr(profit_attribution, "fifo_close_lots", profit_attribution.fifo_close_lots)
+    # This unit test isolates fee handoff; separate tests validate persisted
+    # identity/fee evidence on the real verifier.
+    monkeypatch.setattr(accounting, "_verified_closed_lot_memory_outcome",
+        lambda rows: {**accounting._closed_lot_memory_outcome(rows), "cost_provenance": "exact_fifo_round_trip_v1"})
     accounting.install_paper_execution_accounting()
     assert fake._execute_close_position("crypto", {"symbol": "TEST-USD"}, 101, "exit",
                                         quote_metadata={"paper_fee_pct": 0.001}) is True

@@ -1,4 +1,6 @@
+import json
 import os
+from datetime import timedelta
 
 import pandas as pd
 import pytest
@@ -65,6 +67,12 @@ def test_postgres_v45_abstention_resolution_is_observational_only():
     resolve_at = pd.Timestamp("2026-09-02T00:15:00Z").to_pydatetime()
     legacy_observed_at = pd.Timestamp("2026-09-01T23:00:00Z").to_pydatetime()
     legacy_resolve_at = pd.Timestamp("2026-09-01T23:15:00Z").to_pydatetime()
+    decision = observed_at + timedelta(seconds=1)
+    payload = {"timing_contract": sampler.TIMING_CONTRACT,
+               "model_version": sampler.MODEL_VERSION, "execution_allowed": False,
+               "feature_bar_closed_at": observed_at.isoformat(),
+               "target_bar_closed_at": resolve_at.isoformat(),
+               "decision_available_at": decision.isoformat()}
 
     with sampler.connect() as conn:
         conn.execute(
@@ -94,8 +102,8 @@ def test_postgres_v45_abstention_resolution_is_observational_only():
             """
             INSERT INTO v45_shadow_predictions
             (symbol, provider_symbol, model, model_version, observed_at, resolve_at,
-             spot_price, status, reason)
-            VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)
+             spot_price, status, reason, payload, created_at)
+            VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s::jsonb,%s)
             """,
             (
                 "BTC-USD",
@@ -107,6 +115,8 @@ def test_postgres_v45_abstention_resolution_is_observational_only():
                 100.0,
                 "ABSTAIN_PENDING",
                 "current",
+                json.dumps(payload),
+                decision,
             ),
         )
 
@@ -119,9 +129,11 @@ def test_postgres_v45_abstention_resolution_is_observational_only():
         index=pd.to_datetime(["2026-09-02T00:15:00Z", "2026-09-02T00:20:00Z"]),
     )
 
+    history.attrs["timing_contract"] = sampler.TIMING_CONTRACT
+    history.attrs["closed_through"] = history.index[-1]
     try:
         resolved = sampler._resolve_pending("BTC-USD", history)
-        assert resolved == {"predictions": 0, "abstentions": 1}
+        assert resolved == {"predictions": 0, "abstentions": 1, "invalid_timing": 0, "missing_horizon": 0}
 
         evidence = sampler.evidence_summary()
         assert evidence["total_observations"] == 2

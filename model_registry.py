@@ -135,4 +135,5 @@ register_model("crypto nested adaptive selector", "v41-nested-selector", "shadow
 register_model("crypto sign transition selector", "v42-sign-transition", "shadow", "requires causal sign-transition walk-forward validation")
 register_model("crypto selective sign transition", "v43-selective-transition", "shadow", "requires coverage-constrained selective walk-forward validation")
 register_model("crypto selective sign transition", "v43-selective-transition-data-v2", "shadow", "data-corrected transition labels; requires independent walk-forward validation")
-register_model("crypto selective flow reversal", "v45-flow-shadow", "shadow", "BTC/ETH research only; requires disjoint forward validation before any promotion")
+register_model("crypto selective flow reversal", "v45-flow-shadow", "shadow", "Historical observations; legacy timing is not v2 evidence")
+register_model("crypto selective flow reversal", "v45-flow-shadow-v2", "shadow", "Closed-bar exact-horizon BTC/ETH research only; requires disjoint cost-aware forward validation before any promotion")

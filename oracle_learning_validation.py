@@ -264,13 +264,18 @@ def refresh_weaknesses(conn: Any, *, market: str | None = None) -> dict[str, int
 def evaluate_promotion_evidence(conn: Any, market: str) -> dict[str, Any]:
     """Research recommendation only; never promotes or changes execution behavior."""
     stats = conn.execute(
-        f"""SELECT COUNT(*)::int AS samples,AVG(net_pnl) AS expectancy,
-                  SUM(CASE WHEN net_pnl>0 THEN net_pnl ELSE 0 END) AS gross_win,
-                  ABS(SUM(CASE WHEN net_pnl<0 THEN net_pnl ELSE 0 END)) AS gross_loss
-           FROM oracle_brain_episodes WHERE {_exact_cost_outcome_sql()} AND market=%s""",
+        f"""SELECT COUNT(*) FILTER (WHERE qualified)::int AS samples,
+                  COUNT(*)::int AS observed_samples,
+                  AVG(net_pnl) FILTER (WHERE qualified) AS expectancy,
+                  SUM(CASE WHEN qualified AND net_pnl>0 THEN net_pnl ELSE 0 END) AS gross_win,
+                  ABS(SUM(CASE WHEN qualified AND net_pnl<0 THEN net_pnl ELSE 0 END)) AS gross_loss
+           FROM (SELECT net_pnl, ({_exact_cost_outcome_sql()}) AS qualified
+                 FROM oracle_brain_episodes WHERE market=%s) episodes""",
         (market,),
     ).fetchone() or {}
     samples = int(stats.get("samples") or 0)
+    observed_samples = int(stats.get("observed_samples") or 0)
+    coverage = samples / observed_samples if 0 < observed_samples and samples <= observed_samples else 0.0
     loss = _f(stats.get("gross_loss"))
     pf = (_f(stats.get("gross_win")) / loss) if loss > 0 else None
     # A legacy calibration cache may still contain exit-only-cost outcomes.
@@ -300,6 +305,8 @@ def evaluate_promotion_evidence(conn: Any, market: str) -> dict[str, Any]:
     expectancy = _f(stats.get("expectancy"), float("nan"))
     expectancy = expectancy if samples and math.isfinite(expectancy) else None
     reasons = []
+    if coverage < .8: reasons.append("insufficient_exact_outcome_coverage")
+    if calibration_samples < .8 * samples: reasons.append("insufficient_calibration_coverage")
     if samples < PROMOTION_MIN_SAMPLES: reasons.append("insufficient_exact_samples")
     if expectancy is None: reasons.append("post_cost_expectancy_unavailable")
     elif expectancy <= 0: reasons.append("nonpositive_expectancy")
@@ -314,6 +321,8 @@ def evaluate_promotion_evidence(conn: Any, market: str) -> dict[str, Any]:
         "candidate_key": f"brain_paper_influence:{market}",
         "market": market,
         "samples": samples,
+        "observed_samples": observed_samples,
+        "exact_outcome_coverage": coverage,
         "expectancy": expectancy,
         "profit_factor": pf,
         "calibration_error": calibration_error,
